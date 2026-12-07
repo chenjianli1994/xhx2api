@@ -8,6 +8,7 @@ package pool
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -20,6 +21,9 @@ type State struct {
 	Nickname string `json:"nickname,omitempty"`
 	// Priority 供 priority 策略使用；数值越小越优先。默认 100。
 	Priority int `json:"priority,omitempty"`
+	// WeightManual 是手写权重（0 会被归一成 1）：乘在闲置补偿之上，
+	// 适合「这个号额度多，多喂一点」这种人工意图。1 = 不干预。
+	WeightManual float64 `json:"weight_manual,omitempty"`
 
 	Disabled bool `json:"disabled,omitempty"`
 	Paused   bool `json:"paused,omitempty"`
@@ -107,6 +111,7 @@ func (p *Pool) Restore(path string) (int, error) {
 		if st.Priority <= 0 {
 			st.Priority = 100
 		}
+		st.WeightManual = NormalizeWeight(st.WeightManual)
 		p.states[st.UID] = st
 		// 账号文件里的积分/签到是更权威的落点（用户可能手工改过）。
 		if a := p.auths[st.UID]; a != nil {
@@ -235,6 +240,47 @@ func (p *Pool) SetPriority(uid string, priority int) bool {
 	st.Priority = priority
 	p.markDirtyLocked()
 	return true
+}
+
+// SetWeight 设置手写权重（面板可调）。范围 [MinManualWeight, MaxManualWeight]。
+func (p *Pool) SetWeight(uid string, weight float64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.states[uid]
+	if st == nil {
+		return false
+	}
+	st.WeightManual = NormalizeWeight(weight)
+	p.markDirtyLocked()
+	return true
+}
+
+// 手写权重的取值范围。
+//
+// 上限 10 是「最多把全部流量倾斜到这一个号」；下限 0.1 是「几乎不用但保留试水」。
+// 不设成 0/无穷：0 会让 weighted_random 的 total 变 0 回退轮转，等于设置失效。
+const (
+	MinManualWeight = 0.1
+	MaxManualWeight = 10
+)
+
+// NormalizeWeight 归一化手写权重：<=0 视为「没设」，回落 1。
+func NormalizeWeight(w float64) float64 {
+	if w <= 0 {
+		return 1
+	}
+	return math.Round(ClampF(w, MinManualWeight, MaxManualWeight)*100) / 100
+}
+
+// ClampF 把 v 钳在 [lo, hi]。
+func ClampF(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 // Update 在持锁状态下修改状态（面板/调度器用，避免直接暴露 State 指针）。

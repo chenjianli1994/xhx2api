@@ -955,8 +955,11 @@ func (h *Handler) serveImage(w http.ResponseWriter, r *http.Request, started tim
 			cancel()
 			kind := classifyErr(gerr, 0, gerr.Error())
 			lastKind, lastErr = kind, gerr
+			// 明细带业务码前缀：账号 last_error 只留前 200 字符，码落在尾巴上会被
+			// 截掉等于没记。公开错误体仍走 errorResponse 的固定文案，不带码。
+			msg := upstream.WithCode(gerr.Error(), upstream.CodeOf(gerr))
 			if tr != nil {
-				tr.errKind, tr.errMsg = kind, gerr.Error()
+				tr.errKind, tr.errMsg = kind, msg
 			}
 			log.Printf("WARN: [images] uid=%s attempt=%d kind=%s: %v", a.UID, attempt+1, kind, gerr)
 
@@ -979,7 +982,7 @@ func (h *Handler) serveImage(w http.ResponseWriter, r *http.Request, started tim
 				continue
 			}
 
-			lease.Release(&kind, gerr.Error(), elapsed)
+			lease.Release(&kind, msg, elapsed)
 			if !shouldRotateImage(kind) {
 				break
 			}

@@ -46,6 +46,13 @@ type anthropicStream struct {
 	stopReason string
 	promptTok  int64
 	completTok int64
+
+	// reasonAcc / textAcc 累积已发出的思考与正文文本；suppressText 表示已判定
+	// 「接下来的正文就是刚才那段 thinking 的原文」（promote 兜底把思考写进 content），
+	// 转成 Anthropic 事件时不能再吐一遍 text_delta。
+	reasonAcc    string
+	textAcc      string
+	suppressText bool
 }
 
 func newAnthropicStream(w http.ResponseWriter, model string) *anthropicStream {
@@ -130,17 +137,14 @@ func (s *anthropicStream) onChunk(chunk map[string]any) {
 	s.ensureStart()
 	if reasoning, ok := delta["reasoning_content"].(string); ok && reasoning != "" {
 		s.openBlock("thinking")
+		s.reasonAcc += reasoning
 		s.emit("content_block_delta", map[string]any{
 			"type": "content_block_delta", "index": s.current.index,
 			"delta": map[string]any{"type": "thinking_delta", "thinking": reasoning},
 		})
 	}
 	if text, ok := delta["content"].(string); ok && text != "" {
-		s.openBlock("text")
-		s.emit("content_block_delta", map[string]any{
-			"type": "content_block_delta", "index": s.current.index,
-			"delta": map[string]any{"type": "text_delta", "text": text},
-		})
+		s.onTextDelta(text)
 	}
 	if calls, ok := delta["tool_calls"].([]any); ok {
 		for _, raw := range calls {
@@ -152,6 +156,42 @@ func (s *anthropicStream) onChunk(chunk map[string]any) {
 			s.onToolDelta(index, call)
 		}
 	}
+}
+
+// onTextDelta 输出正文增量，并抑制「promote 把思考原文又当正文发一遍」的重复。
+//
+// 判据与非流式 chatToAnthropicMessage 完全一致：累积的 reasoning 与累积的
+// content trim 后相等，就说明这段正文是刚才 thinking 的原文，整段吞掉（不打开
+// text 块、不发 text_delta）。delta 是分片的，只能按累积比较——前缀阶段不相等，
+// 只有累积追上 thinking 全文那一刻才相等。之后若真有更长的正文（模型在思考之后
+// 又说了新内容），把多出来的尾巴补发出去并退出抑制态，避免吞掉真实回答。
+func (s *anthropicStream) onTextDelta(text string) {
+	s.textAcc += text
+	trimmedText := strings.TrimSpace(s.textAcc)
+	trimmedReason := strings.TrimSpace(s.reasonAcc)
+	if s.suppressText {
+		rest := strings.TrimPrefix(trimmedText, trimmedReason)
+		if rest == "" {
+			return
+		}
+		s.suppressText = false
+		s.openBlock("text")
+		s.emit("content_block_delta", map[string]any{
+			"type": "content_block_delta", "index": s.current.index,
+			"delta": map[string]any{"type": "text_delta", "text": rest},
+		})
+		return
+	}
+	if trimmedReason != "" && trimmedText == trimmedReason {
+		// 整段正文就是思考原文：thinking 已经吐过，这里不能再吐。
+		s.suppressText = true
+		return
+	}
+	s.openBlock("text")
+	s.emit("content_block_delta", map[string]any{
+		"type": "content_block_delta", "index": s.current.index,
+		"delta": map[string]any{"type": "text_delta", "text": text},
+	})
 }
 
 // onToolDelta 处理工具调用的增量。

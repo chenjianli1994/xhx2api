@@ -300,6 +300,9 @@ func (c *Client) ConfirmIAM(ctx context.Context, token string) error {
 	if token == "" {
 		return &Error{Kind: ErrClient, Status: 400, Msg: "token 为空"}
 	}
+	// 从票里反推 uid 挂到 ctx 上：这一步还没有 *auth.Auth，不补的话
+	// scope=account 档会把它当成「无账号请求」直接走直连，出口就漏了。
+	ctx = withAccount(ctx, auth.JWTUserID(token))
 	resp, err := c.doJSON(ctx, nil, http.MethodPost, c.authBase()+IamConfirmPath, map[string]any{},
 		map[string]string{"Accept": "application/json", "Authorization": "Bearer " + token})
 	if err != nil {
@@ -399,6 +402,9 @@ func (c *Client) FetchProfile(ctx context.Context, token string) (*Profile, erro
 	if token == "" {
 		return nil, &Error{Kind: ErrClient, Status: 400, Msg: "token 为空"}
 	}
+	// 同 ConfirmIAM：这一步只有票、没有账号对象，uid 从票里反推后挂 ctx，
+	// 否则「客户端目录扫描」这条链的出口判定会把带账号的请求当成无账号。
+	ctx = withAccount(ctx, auth.JWTUserID(token))
 	resp, err := c.doJSON(ctx, nil, http.MethodGet, c.authBase()+UserInfoPath, nil, map[string]string{
 		"Accept":        "application/json",
 		"Authorization": "Bearer " + token,

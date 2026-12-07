@@ -20,6 +20,7 @@ package upstream
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -55,16 +56,20 @@ const (
 	MobileGrantPath = "/login/points/grant"
 	DesktopGrantURL = Origin + "/api/web/desktop/v1/login/points/grant"
 
-	// DefaultModel 是目录拉不到时的兜底模型名（v1.1.0 客户端 model_catalog
-	// 的 default_model 实测值）。raccoon-chat-ml-5-5 虽不在目录里，上游仍接受，
-	// 客户端写死 gpt-4o 一类名字时由 server 层的别名表映射到它。
-	DefaultModel = "raccoon-8c4485"
+	// DefaultModel 是目录拉不到时的兜底模型名（1.2.7 客户端 model_catalog
+	// 的 default_model 实测值）；旧的 raccoon-8c4485 已下架，留着兜底等于
+	// 让上游在目录不可达时回「模型不存在」。客户端写死 gpt-4o 一类名字时由
+	// server 层的别名表映射到 AliasModel。
+	DefaultModel = "sn-deepseek-v4-1-flash-1017"
 
 	// AliasModel 是「客户端写了通用模型名」时的落点。
 	AliasModel = "raccoon-chat-ml-5-5"
 
-	// DefaultClientVersion 是出站 x-client-version 的内置值（v1.1.0 抓包）。
-	DefaultClientVersion = "v1.1.0"
+	// DefaultClientVersion 是出站 x-client-version 的内置值（1.2.7 桌面端实测）。
+	//
+	// off 档也发新值：值本身是错误信息（v1.1.0 已不存在），按档分流值要改七处
+	// clientIDHeaders 调用点，收益是零——上游没有「旧值必须配旧头」的规则。
+	DefaultClientVersion = "v1.2.7"
 
 	// BillsQuery 是「全部流水」查询串（含消费行），只用于对账 RecentBills。
 	//
@@ -155,6 +160,11 @@ type Error struct {
 	Kind   ErrKind
 	Status int
 	Msg    string
+	// BizCode 是上游业务码（如 200109）；0 = 未知。
+	//
+	// 只进日志 / 面板 trace.errMsg / 账号 last_error，不进公开错误体：
+	// 公开响应体只放网关自己写的固定文案。
+	BizCode int
 	// Busy 表示上游排队：可以原地重试，不是账号问题。
 	Busy bool
 	// RetryAfterSecs 是上游建议的重试间隔（排队态才有）。
@@ -384,6 +394,36 @@ type Client struct {
 	// shortTimeout 是短请求的总超时。共享 client 上有一份（HTTP.Timeout），
 	// 按账号的 client 是临时造的，得单独记一份。
 	shortTimeout time.Duration
+
+	// 出站请求形状开关（会话头 / 请求头名 / gzip / 思考兜底），热更新。
+	// 零值 = 两个头名都为空 = 都不发，所以装配处必须显式 SetRequestOptions。
+	optMu sync.RWMutex
+	opts  RequestOptions
+
+	// 形状自检落盘（T0.1）：wire 为 nil 时 snapshot 直接返回 nil，热路径只多
+	// 一次 RLock。capture 与 wire 同锁更新，避免「读到开关却读到旧路径」。
+	wireMu  sync.RWMutex
+	wire    *chatWireRecorder
+	capture ShapeCapture
+
+	// 账号级形状降级（T0.4）：按 uid 记住「这个号回落到哪一档」的截止时刻。
+	// 与 optMu 分开：降级是账号维度的高频读写，不该和配置读抢同一把锁。
+	shapeMu       sync.Mutex
+	shapeDegraded map[string]shapeDegrade
+
+	// Tier B 的连接池（按出口身份缓存）：自写 h1 写出器绕开 net/http 的
+	// 头名规范化与字母序，代价是连接池要自己管。只在 full 档使用。
+	tbMu    sync.Mutex
+	tbPools map[string]*tierBPool
+}
+
+// shapeDegrade 记「某账号被降级到哪一档、到什么时刻」。
+//
+// 只存截止时刻是不够的：full 档降级应该先降到 http（保住头集合，只是丢了
+// 字节序），而不是一步退回 off 把 Tier A 一起丢掉。
+type shapeDegrade struct {
+	shape Shape
+	until time.Time
 }
 
 type refreshFlight struct {
@@ -450,6 +490,16 @@ func (c *Client) SetTimeouts(short, header, idle time.Duration) {
 			if tr, ok := hc.Transport.(*http.Transport); ok {
 				tr.ResponseHeaderTimeout = header
 			}
+		}
+		// Tier B 的池不挂在任何 *http.Client 上（按身份临时造），这里按池刷。
+		c.tbMu.Lock()
+		pools := make([]*tierBPool, 0, len(c.tbPools))
+		for _, p := range c.tbPools {
+			pools = append(pools, p)
+		}
+		c.tbMu.Unlock()
+		for _, p := range pools {
+			p.SetHeaderTimeout(header)
 		}
 	}
 	c.headerTimeout = header
@@ -632,7 +682,10 @@ func (c *Client) timeouts() (short, header time.Duration) {
 // 带账号 ⇒ 出口恒定）。否则回落到共享 client——即代理未启用时行为与改造前
 // 完全一致，这也是所有既有测试的前提。
 func (c *Client) clientFor(ctx context.Context, kind clientKind, rawURL string) *http.Client {
-	if uid := accountUID(ctx); uid != "" && c.proxy.usableFor(uid, rawURL) {
+	// 传裸 uid（可能为空）：uid 归一在 proxyManager 内部完成（scope=all 下
+	// 无账号的登录请求要走 loginIdentity 那条固定出口），这里提前短路会把它挡掉。
+	uid := accountUID(ctx)
+	if c.proxy.usableFor(uid, rawURL) {
 		short, header := c.timeouts()
 		total := short
 		if kind == kindImage {
@@ -684,6 +737,12 @@ func (c *Client) do(req *http.Request) (*apiResponse, error) {
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", c.currentUA())
 	}
+	// 短请求只补请求 id：会话头只在对话路径发（见 ChatStreamMeta）。
+	// 这里清掉 SessionHeader 而不是另写一份逻辑——即使调用方的 ctx 挂着会话键
+	// （handler 里会话键是挂在同一个 ctx 上的），积分/续期也不会带上会话头。
+	opt := c.RequestOpts()
+	opt.SessionHeader = ""
+	applyTraceHeaders(req, req.Context(), opt)
 	resp, err := c.clientFor(req.Context(), kindShort, req.URL.String()).Do(req)
 	if err != nil && req.Context().Err() != nil {
 		return nil, req.Context().Err()
@@ -782,11 +841,17 @@ func payloadOf(resp *apiResponse, action string) (map[string]any, error) {
 		case 429:
 			hint = "，请稍后重试"
 		}
-		return nil, &Error{
+		err := &Error{
 			Kind:   Classify(resp.Status, string(resp.Body)),
 			Status: resp.Status,
 			Msg:    fmt.Sprintf("小浣熊 %s失败（HTTP %d）%s: %s", action, resp.Status, hint, truncate(errorText(resp.Body), 200)),
 		}
+		// 非 2xx 也可能带业务码（实测 429 回 {"code":200109}）；带上才能把
+		// 「异常调用」和普通限流区分开（判罚策略在 pool，不在本包）。
+		if biz, _ := businessCodeOf(resp.Body); biz != 0 {
+			err.BizCode = biz
+		}
+		return nil, err
 	}
 	decoder := json.NewDecoder(bytes.NewReader(resp.Body))
 	decoder.UseNumber()
@@ -1017,6 +1082,58 @@ func (c *Client) GetUserInfo(ctx context.Context, a *auth.Auth) (uid, nickname, 
 // ---------------------------------------------------------------------------
 // 推理
 
+// ChatMeta 是对话请求的出站形状元数据（不影响 body 内容）。
+type ChatMeta struct {
+	// TurnTitle 非空时作为 X-RACCOON-Title 发出（积分流水的 event_name 靠它）。
+	TurnTitle string
+	// DisableGzip 本请求显式不压缩——调用方按「必须被按字段审计」的场景关掉它。
+	DisableGzip bool
+}
+
+// WouldGzip 报告这次对话请求会不会被压缩（handler 用它决定要不要为「按字段
+// 审计」的场景显式关掉）。
+func (c *Client) WouldGzip(body []byte, disable bool) bool {
+	return c.wouldGzip(body, disable)
+}
+
+// wouldGzip 判断是否压缩：开关打开、未显式禁用、且体积达到阈值。
+func (c *Client) wouldGzip(body []byte, disable bool) bool {
+	if disable {
+		return false
+	}
+	opt := c.RequestOpts()
+	if !opt.Gzip {
+		return false
+	}
+	min := opt.GzipMinBytes
+	if min <= 0 {
+		min = defaultGzipMinBytes
+	}
+	return len(body) >= min
+}
+
+// encodeRequestBody 返回请求体 reader 与要发的 Content-Encoding（"" = 不压缩）。
+//
+// 压缩结果必须先落成 []byte、再包成 bytes.Reader：直接把 gzip.Writer 当 body
+// 会让 http.NewRequest 拿不到 GetBody，retryDirect 于是静默重发空 body——而且
+// 只在「代理出口不通」这条罕见路径上出问题，最难查。
+func (c *Client) encodeRequestBody(body []byte, disableGzip bool) (io.Reader, string) {
+	if !c.wouldGzip(body, disableGzip) {
+		return bytes.NewReader(body), ""
+	}
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(body); err != nil {
+		_ = zw.Close()
+		return bytes.NewReader(body), ""
+	}
+	if err := zw.Close(); err != nil {
+		// 压缩失败发原文：宁可体积大，也不能把请求弄坏。
+		return bytes.NewReader(body), ""
+	}
+	return bytes.NewReader(buf.Bytes()), "gzip"
+}
+
 // ChatStream 把 OpenAI 请求体发给小浣熊的 chat/completions。
 //
 // 上游就是 OpenAI 形状：body 原样转发（model 已由 handler 定成规范 id），
@@ -1026,6 +1143,12 @@ func (c *Client) GetUserInfo(ctx context.Context, a *auth.Auth) (uid, nickname, 
 // 积分流水的 event_name（「任务消耗 · <title>」），于是每一笔扣费都能反查到是
 // 哪一次请求——积分对账完全靠它。
 func (c *Client) ChatStream(ctx context.Context, a *auth.Auth, body []byte, turnTitle string) (io.ReadCloser, int, []byte, error) {
+	return c.ChatStreamMeta(ctx, a, body, ChatMeta{TurnTitle: turnTitle})
+}
+
+// ChatStreamMeta 是 ChatStream 的完整形态：出站 id 头、可选 gzip 与标题都在这
+// 落地（只补头、不改 body 语义）。
+func (c *Client) ChatStreamMeta(ctx context.Context, a *auth.Auth, body []byte, meta ChatMeta) (io.ReadCloser, int, []byte, error) {
 	url := c.llmBase() + ChatPath
 	// 派生一个可取消的 ctx：流内空闲看门狗靠它把卡死的流掐断。
 	reqCtx, cancel := context.WithCancel(withAccount(ctx, a.UID))
@@ -1036,7 +1159,8 @@ func (c *Client) ChatStream(ctx context.Context, a *auth.Auth, body []byte, turn
 			cancel()
 		}
 	}()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, bytes.NewReader(body))
+	payload, contentEncoding := c.encodeRequestBody(body, meta.DisableGzip)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, payload)
 	if err != nil {
 		return nil, 500, nil, &Error{Kind: ErrServer, Status: 500, Msg: "构造小浣熊上游请求失败"}
 	}
@@ -1044,18 +1168,44 @@ func (c *Client) ChatStream(ctx context.Context, a *auth.Auth, body []byte, turn
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Cache-Control", "no-cache")
 	req.Header.Set("Accept-Encoding", "identity")
+	if contentEncoding != "" {
+		req.Header.Set("Content-Encoding", contentEncoding)
+	}
 	for key, value := range c.clientIDHeaders() {
 		req.Header.Set(key, value)
 	}
 	req.Header.Set("User-Agent", c.currentUA())
-	if title := strings.TrimSpace(turnTitle); title != "" {
+	if title := strings.TrimSpace(meta.TurnTitle); title != "" {
 		req.Header.Set("X-RACCOON-Title", title)
 	}
 	if token := a.JWT(); token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	// 对话路径既补每请求 id 头，也补会话头（会话键由 handler 用 WithSessionID 挂）。
+	// 形状按账号取档：降级过的账号在这里自然回到旧头集合，handler 不需要知道。
+	opt := c.RequestOpts()
+	shape := c.EffectiveShape(a.UID)
+	if shape != ShapeOff {
+		applyOfficialChatHeaders(req)
+	}
+	applyTraceHeaders(req, reqCtx, chatTraceOpt(shape, opt))
 
-	resp, err := c.clientFor(reqCtx, kindStream, url).Do(req)
+	// 落盘要在所有头都就位之后取快照，否则 diff 里永远看不到会话/请求 id。
+	// resp 声明成局部变量而不是命名返回值：defer 里的闭包按运行时刻取值，
+	// 代理回落分支替换 resp 之后同样落到同一条记录上。
+	var resp *http.Response
+	shot := c.snapshotChatRequest(req, body)
+	defer func() { c.finishChatRequest(shot, resp) }()
+
+	cl := c.clientFor(reqCtx, kindStream, url)
+	// full 档换自写 h1 传输层：标准库表达不了官方的头字节序。
+	// 取不到池时（取拨号器失败）保持 cl 不变，宁可退一档也不要发不出去。
+	if shape == ShapeFull {
+		if tierB := c.tierBClient(reqCtx, url); tierB != nil {
+			cl = tierB
+		}
+	}
+	resp, err = cl.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, 499, nil, &Error{Kind: ErrClient, Status: 499, Msg: "客户端已断开"}
@@ -1084,6 +1234,16 @@ func (c *Client) ChatStream(ctx context.Context, a *auth.Auth, body []byte, turn
 			return nil, 502, nil, &Error{Kind: ErrServer, Status: 502, Msg: "无法连接小浣熊，请检查网络或代理设置"}
 		}
 	}
+	// 无条件解压：官方档自己声明了 Accept-Encoding，Transport 至此不再自动解压，
+	// 不解兜底则官方档一遇压缩响应就整条读不出来。代理回落换上的 resp 也走这里。
+	if resp != nil {
+		encoding := resp.Header.Get("Content-Encoding")
+		if decoded := decodeChatBody(resp.Body, encoding); decoded != resp.Body {
+			resp.Body = decoded
+			// 已解压还留着这个头，下游会把明文当压缩字节再解一次。
+			resp.Header.Del("Content-Encoding")
+		}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		_ = resp.Body.Close()
@@ -1092,10 +1252,16 @@ func (c *Client) ChatStream(ctx context.Context, a *auth.Auth, body []byte, turn
 		if msg == "" {
 			msg = fmt.Sprintf("上游返回 HTTP %d", resp.StatusCode)
 		}
-		return nil, resp.StatusCode, raw, &Error{
+		err := &Error{
 			Kind: kind, Status: resp.StatusCode, Msg: msg,
 			RetryAfterSecs: retryAfterOf(string(raw)), ServiceUnavailable: queueUnavailable(string(raw)),
 		}
+		// 200109 这类业务码被包在非 2xx 体里，判罚策略（pool）只看 BizCode。
+		if biz, _ := businessCodeOf(raw); biz != 0 {
+			err.BizCode = biz
+		}
+		c.degradeIfNonOfficial(a.UID, err.BizCode)
+		return nil, resp.StatusCode, raw, err
 	}
 
 	// stream:false 时上游回的是普通 JSON（不是 SSE）：包成一帧 SSE 交给同一套
@@ -1107,10 +1273,15 @@ func (c *Client) ChatStream(ctx context.Context, a *auth.Auth, body []byte, turn
 			return nil, 502, nil, &Error{Kind: ErrServer, Status: 502, Msg: "读取上游响应失败"}
 		}
 		if event := parseSSELine(string(raw)); event.Kind == sseError {
-			return nil, event.Status, raw, &Error{
+			// BizCode 必须显式带上：漏了它 CodeOf 恒返 0，200109 在 pool 与面板里
+			// 都不可见，等于把「官方形状被拒」记成普通限流。
+			frameErr := &Error{
 				Kind: event.Class, Status: event.Status, Msg: orDefault(event.Message, event.Raw),
+				BizCode:        event.BizCode,
 				RetryAfterSecs: event.RetryAfterSecs, ServiceUnavailable: event.ServiceUnavailable,
 			}
+			c.degradeIfNonOfficial(a.UID, frameErr.BizCode)
+			return nil, event.Status, raw, frameErr
 		}
 		frame := deltaFrameOf(raw)
 		stream := "data: " + string(frame) + "\n\ndata: [DONE]\n\n"
@@ -1131,10 +1302,13 @@ func (c *Client) ChatStream(ctx context.Context, a *auth.Auth, body []byte, turn
 	}
 	if first.Kind == sseError {
 		_ = resp.Body.Close()
-		return nil, first.Status, []byte(first.Raw), &Error{
+		firstErr := &Error{
 			Kind: first.Class, Status: first.Status, Msg: orDefault(first.Message, first.Raw),
+			BizCode:        first.BizCode,
 			RetryAfterSecs: first.RetryAfterSecs, ServiceUnavailable: first.ServiceUnavailable,
 		}
+		c.degradeIfNonOfficial(a.UID, firstErr.BizCode)
+		return nil, first.Status, []byte(first.Raw), firstErr
 	}
 	handedOff = true
 	return br.stream(), resp.StatusCode, nil, nil
@@ -1224,7 +1398,7 @@ func (b *idleBody) Close() error {
 // 一个统一落点，不必在每个 handler 里各插一段。
 func PrepareBody(src []byte) []byte { return src }
 
-// clientIDHeaders 复刻 v1.1.0 桌面客户端的识别头（抓包实测）。
+// clientIDHeaders 复刻桌面客户端的识别头（1.2.7 抓包实测）。
 // 上游网关按客户端渠道做风控，缺了这些头虽能过，但带上最贴近真实流量。
 func (c *Client) clientIDHeaders() map[string]string {
 	return map[string]string{

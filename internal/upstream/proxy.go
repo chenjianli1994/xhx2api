@@ -71,30 +71,72 @@ type ProxyConfig struct {
 const (
 	// ProxyScopePoints 只让积分相关请求（余额/流水/领取）走代理。
 	ProxyScopePoints = "points"
-	// ProxyScopeAll 所有带账号的请求都走代理。
+	// ProxyScopeAccount 让所有带账号的上游请求走代理：聊天、生图、资料、
+	// 续期、设备绑定与积分。登录域不在内（那时还没有账号）。
+	ProxyScopeAccount = "account"
+	// ProxyScopeAll 连登录域也走代理；无账号的登录请求用 loginIdentity 这条固定出口。
 	ProxyScopeAll = "all"
 )
+
+// loginIdentity 是 scope=all 下「还没拿到账号」的请求所用的固定代理身份。
+//
+// 扫码/短信登录在建隧道时还没有 uid，但它的出口 IP 同样会被风控记账；给它一条
+// 独立且稳定的用户名，既让模板里的 {account} 有值，又不会和任何真账号共用出口。
+const loginIdentity = "login"
 
 // normalizedScope 归一作用域（未知值按 points 处理：最保守）。
 func normalizedScope(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case ProxyScopeAll:
 		return ProxyScopeAll
+	case ProxyScopeAccount:
+		return ProxyScopeAccount
 	default:
 		return ProxyScopePoints
 	}
 }
 
-// appliesTo 判断某个 URL 是否该走代理。
-func (c ProxyConfig) appliesTo(rawURL string) bool {
+// scopeMode 是 normalizedScope 的方法形态，单测直接打 ProxyConfig 更方便。
+func (c ProxyConfig) scopeMode() string { return normalizedScope(c.Scope) }
+
+// hasAccount 判断上下文里是否真带账号。作用域判定必须用它而不是 identityFor：
+// 空 uid 归一成 "login" 之后非空，account 档会把无账号请求也一起吞进来。
+func hasAccount(uid string) bool { return strings.TrimSpace(uid) != "" }
+
+// identityFor 统一算模板替换用的身份：有账号用 uid，没有用 loginIdentity。
+//
+// 五个入口（usableFor / appliesTo 的池转发 / clientFor / dialerFor / transportFor）
+// 都走它。否则空 uid 会在 dialers、trs 里各落一份 "" 键又落一份 "login" 键，
+// 同一个出口被建成两条隧道，{account} 也会被替换成空串。
+func (c ProxyConfig) identityFor(uid string) string {
+	if !hasAccount(uid) {
+		return loginIdentity
+	}
+	return uid
+}
+
+// isPointsURL 判断是否积分域：/api/web/points/v1/*（余额、流水）与各端的 /login/points/grant。
+func isPointsURL(rawURL string) bool {
+	return strings.Contains(rawURL, "/api/web/points/") || strings.Contains(rawURL, "/points/grant")
+}
+
+// appliesTo 判断某个账号上下文的请求是否该走代理。
+//
+// uid 允许为空：只有 scope=all 才让无账号请求走代理（登录域用 loginIdentity）。
+func (c ProxyConfig) appliesTo(uid, rawURL string) bool {
 	if !c.Enabled {
 		return false
 	}
-	if normalizedScope(c.Scope) == ProxyScopeAll {
+	switch c.scopeMode() {
+	case ProxyScopeAll:
 		return true
+	case ProxyScopeAccount:
+		return hasAccount(uid)
+	default:
+		// points 档与今天完全一致：积分域且必须带账号——历史上无账号请求在
+		// clientFor 里就被短路，永远到不了代理，这里保持同一口径。
+		return hasAccount(uid) && isPointsURL(rawURL)
 	}
-	// 积分全域：/api/web/points/v1/*（余额、流水）与各端的 /login/points/grant。
-	return strings.Contains(rawURL, "/api/web/points/") || strings.Contains(rawURL, "/points/grant")
 }
 
 // normalize 补默认值。空模板但 Enabled=true 视为配置错误，由 configure 兜住。
@@ -206,6 +248,22 @@ type proxyManager struct {
 	// 有它以后：失败一次就记下来，冷却期内直接走直连，到期再试一次。
 	failMu   sync.Mutex
 	failedAt map[string]time.Time
+
+	// failWindow 是池级降级的原料：窗口内「不同身份」建连失败的先后时刻。
+	//
+	// 单个账号失败只影响它自己（failedAt 冷却）；但一批账号同时在 2 分钟内
+	// 都连不通，那是代理商/网络整体挂了——继续每个请求先撞一次建连超时，
+	// 会把整池请求拖慢到超时。这时整池暂停走代理，比逐个账号试错便宜得多。
+	failWindow   map[string]time.Time
+	degradedTill time.Time
+
+	// gen 是配置代次：configure 每重建一次缓存就 +1。
+	//
+	// transportFor 是「读快照 → 建 transport → 写缓存」三段，中间没有持锁。
+	// 这期间若有 configure 换模板，它会整体重设 trs/dialers/ep；不带代次校验
+	// 的话，构建中途那份绑着旧出口的 tr 会被写进新一代的 map，此后该身份永久
+	// 命中旧 transport——改了配置不生效、出口串回旧 IP，且没有任何报错。
+	gen uint64
 }
 
 // proxyFailCooldown 是代理连不通后「直接走直连」的时长。
@@ -214,27 +272,44 @@ type proxyManager struct {
 // 超时。到期后自动再试一次（不是永久放弃）——供应商开通用户名后无需重启。
 const proxyFailCooldown = 5 * time.Minute
 
+// 池级降级闸：2 分钟内有 3 个不同身份建连失败 → 整池直连 5 分钟。
+const (
+	proxyGlobalFailWindow    = 2 * time.Minute
+	proxyGlobalFailThreshold = 3
+	proxyGlobalDegradeFor    = 5 * time.Minute
+)
+
 func newProxyManager() *proxyManager {
 	return &proxyManager{
-		dialers:  map[string]proxy.Dialer{},
-		trs:      map[string]*http.Transport{},
-		egress:   map[string]egressEntry{},
-		probing:  map[string]bool{},
-		failedAt: map[string]time.Time{},
+		dialers:    map[string]proxy.Dialer{},
+		trs:        map[string]*http.Transport{},
+		egress:     map[string]egressEntry{},
+		probing:    map[string]bool{},
+		failedAt:   map[string]time.Time{},
+		failWindow: map[string]time.Time{},
 	}
 }
 
-// configure 热更新配置。模板/开关变化时清掉所有缓存：
-// 旧 transport 绑的是旧出口，留着继续用等于「改了配置没生效」。
-func (m *proxyManager) configure(cfg ProxyConfig) {
+// configure 热更新配置。模板/开关/拨号超时变化时清掉所有缓存：
+// 旧 transport 绑的是旧出口（拨号超时也烘进了 transport 的拨号回调），
+// 留着继续用等于「改了配置没生效」。
+// configure 应用新配置，返回是否发生了实质变更。
+//
+// 返回值存在的唯一理由：调用方据此决定要不要作废 Tier B 池。配置没变时
+// 每次面板保存都丢池会让 full 档凭空重建连接，纯属抖动。
+func (m *proxyManager) configure(cfg ProxyConfig) bool {
 	cfg = cfg.normalize()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	same := m.cfg.Enabled == cfg.Enabled && m.cfg.Template == cfg.Template
+	same := m.cfg.Enabled == cfg.Enabled && m.cfg.Template == cfg.Template &&
+		m.cfg.DialTimeout == cfg.DialTimeout
 	m.cfg = cfg
 	if same {
-		return
+		return false
 	}
+	// 代次先自增，再重设缓存：transportFor 的写缓存以代次比对为准，
+	// 任何「构建期间换了配置」的旧 tr 都会被判为过期而丢弃。
+	m.gen++
 	m.ep, m.epErr = proxyEndpoint{}, nil
 	if cfg.Enabled {
 		m.ep, m.epErr = parseProxyTemplate(cfg.Template)
@@ -248,7 +323,12 @@ func (m *proxyManager) configure(cfg ProxyConfig) {
 	m.probing = map[string]bool{}
 	m.failMu.Lock()
 	m.failedAt = map[string]time.Time{}
+	// 换了模板/开关，旧模板的失败样本不再代表新出口：降级状态一起清掉，
+	// 否则改完配置还要白等 5 分钟才有机会验证新模板。
+	m.failWindow = map[string]time.Time{}
+	m.degradedTill = time.Time{}
 	m.failMu.Unlock()
+	return true
 }
 
 // usable 报告当前是否可以走代理。
@@ -258,23 +338,82 @@ func (m *proxyManager) usable() bool {
 	return m.cfg.Enabled && m.epErr == nil && m.ep.host != ""
 }
 
-// usableFor 报告「这个账号此刻是否该走代理」：全局启用、作用域命中、
-// 且不在失败冷却窗口里。
+// degraded 报告代理池是否处于「整体挂了、先全走直连」的降级期。
+//
+// 到期就地清理窗口：降级结束后重新给每个身份一次机会，不需要重启。
+func (m *proxyManager) degraded() bool {
+	m.failMu.Lock()
+	defer m.failMu.Unlock()
+	if m.degradedTill.IsZero() {
+		return false
+	}
+	if time.Now().Before(m.degradedTill) {
+		return true
+	}
+	m.degradedTill = time.Time{}
+	m.failWindow = map[string]time.Time{}
+	return false
+}
+
+// degradedUntil 返回降级到期时刻（未降级为零值），供只读状态接口展示。
+func (m *proxyManager) degradedUntil() time.Time {
+	m.failMu.Lock()
+	defer m.failMu.Unlock()
+	if m.degradedTill.IsZero() || !time.Now().Before(m.degradedTill) {
+		return time.Time{}
+	}
+	return m.degradedTill
+}
+
+// identityFor 取当前配置下的归一身份（五个入口共用）。
+func (m *proxyManager) identityFor(uid string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cfg.identityFor(uid)
+}
+
+// snapshot 取一份当前代理配置的拷贝。
+//
+// Tier B 的连接池按身份缓存，重建连接时才用到这份配置。分几次读 m.cfg 会把
+// 不同代的配置拼在一起，和 transportFor 里的踩坑同理。
+func (m *proxyManager) snapshot() ProxyConfig {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cfg
+}
+
+// usableFor 报告「这个账号此刻是否该走代理」：全局启用、池级没降级、
+// 作用域命中，且这个身份不在失败冷却窗口里。
 func (m *proxyManager) usableFor(uid, rawURL string) bool {
 	if !m.usable() {
 		return false
 	}
-	if !m.appliesTo(rawURL) {
+	if m.degraded() {
 		return false
 	}
-	return !m.inFailCooldown(uid)
+	cfgApplies, identity := m.appliesToIdentity(uid, rawURL)
+	if !cfgApplies {
+		return false
+	}
+	return !m.inFailCooldown(identity)
 }
 
-// appliesTo 判断某 URL 是否该走代理（按当前配置的作用域）。
-func (m *proxyManager) appliesTo(rawURL string) bool {
+// appliesToIdentity 一次加锁算出「是否命中作用域」与「归一身份」，
+// 避免两次读配置之间被 configure 换了模板。
+func (m *proxyManager) appliesToIdentity(uid, rawURL string) (bool, string) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.cfg.appliesTo(rawURL)
+	return m.cfg.appliesTo(uid, rawURL), m.cfg.identityFor(uid)
+}
+
+// appliesTo 判断某账号上下文的请求是否该走代理（按当前配置的作用域）。
+//
+// 这里传的是裸 uid 而不是归一身份：account / points 两档要按「是否真有账号」
+// 判，把 loginIdentity 当成账号会让无账号请求也走代理。
+func (m *proxyManager) appliesTo(uid, rawURL string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cfg.appliesTo(uid, rawURL)
 }
 
 // sourceOf 返回账号的代理身份（脱敏），未启用时返回空串。
@@ -284,11 +423,14 @@ func (m *proxyManager) sourceOf(uid string) string {
 	if !m.cfg.Enabled || m.epErr != nil {
 		return ""
 	}
-	return m.ep.sourceOf(uid)
+	return m.ep.sourceOf(m.cfg.identityFor(uid))
 }
 
-// dialerFor 取（并缓存）某账号的 SOCKS5 拨号器。
+// dialerFor 取（并缓存）某身份的 SOCKS5 拨号器。
+//
+// 首行归一：空 uid 与 "login" 必须落到同一个拨号器，否则同一条出口被建两条隧道。
 func (m *proxyManager) dialerFor(uid string) (proxy.Dialer, error) {
+	uid = m.identityFor(uid)
 	m.mu.RLock()
 	if d, ok := m.dialers[uid]; ok {
 		m.mu.RUnlock()
@@ -314,79 +456,141 @@ func (m *proxyManager) dialerFor(uid string) (proxy.Dialer, error) {
 	return d, nil
 }
 
-// transportFor 取（并缓存）某账号专属的 transport。
+// transportFor 取（并缓存）某身份专属的 transport。
 //
 // headerTimeout 是「等响应头」的上限，生图要传 0（它耗时 20-200s，
 // 120s 的响应头超时会卡在边上）。
 func (m *proxyManager) transportFor(uid string, headerTimeout time.Duration) (*http.Transport, error) {
-	m.mu.RLock()
-	cfg := m.cfg
-	m.mu.RUnlock()
-
-	key := fmt.Sprintf("%s|%s", uid, headerTimeout)
-	m.mu.RLock()
-	if tr, ok := m.trs[key]; ok {
+	// 构建过程跨多次加锁，配置随时可能被 configure 换掉；最多重试几次，
+	// 每次都从「同一代」的快照重建，宁可多建一条也不留下绑错出口的缓存。
+	const attempts = 3
+	for i := 0; i < attempts; i++ {
+		// 身份、配置、代次必须在同一次读锁里取齐：分几次取会把不同代的快照
+		// 拼在一起，建出来的 tr 就说不清属于哪一代了。
+		m.mu.RLock()
+		identity := m.cfg.identityFor(uid)
+		cfg := m.cfg
+		gen := m.gen
+		key := fmt.Sprintf("%s|%s", identity, headerTimeout)
+		cached, ok := m.trs[key]
 		m.mu.RUnlock()
-		return tr, nil
-	}
-	m.mu.RUnlock()
-
-	d, err := m.dialerFor(uid)
-	if err != nil {
-		return nil, err
-	}
-
-	tr := newTransport(headerTimeout)
-	// 按账号的连接池要收窄：11 个账号各 200 条空闲连接是纯浪费。
-	tr.MaxIdleConns = 16
-	tr.MaxIdleConnsPerHost = 8
-	// 显式关掉环境变量代理：连不连代理只能由本配置决定。
-	// 否则容器里一个 HTTP_PROXY 就能把出站悄悄挪回被封的 IP。
-	tr.Proxy = nil
-	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		conn, derr := m.dialFor(ctx, d, cfg, network, addr)
-		if derr != nil {
-			m.noteDialFailure(uid)
-			// 包成可识别类型：出口不可用和「账号有问题」是两件事，
-			// 混为一谈会让一次代理故障把好号全打进熔断。
-			return nil, &proxyDialError{uid: uid, addr: addr, err: derr}
+		if ok {
+			return cached, nil
 		}
-		return conn, nil
-	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if existing, ok := m.trs[key]; ok {
-		return existing, nil
+		d, err := m.dialerFor(identity)
+		if err != nil {
+			return nil, err
+		}
+
+		tr := newTransport(headerTimeout)
+		// 按账号的连接池要收窄：11 个账号各 200 条空闲连接是纯浪费。
+		tr.MaxIdleConns = 16
+		tr.MaxIdleConnsPerHost = 8
+		// 显式关掉环境变量代理：连不连代理只能由本配置决定。
+		// 否则容器里一个 HTTP_PROXY 就能把出站悄悄挪回被封的 IP。
+		tr.Proxy = nil
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, derr := m.dialFor(ctx, d, cfg, network, addr)
+			if derr != nil {
+				m.noteDialFailure(identity)
+				// 包成可识别类型：出口不可用和「账号有问题」是两件事，
+				// 混为一谈会让一次代理故障把好号全打进熔断。
+				return nil, &proxyDialError{uid: identity, addr: addr, err: derr}
+			}
+			return conn, nil
+		}
+
+		if cached, ok := m.commitTransport(identity, headerTimeout, gen, tr); ok {
+			return cached, nil
+		}
+		// 代次变了：这份 tr 的拨号回调绑的是旧出口，写进新 map 就等于把这个
+		// 身份永久钉在旧出口上（改配置不生效、出口串旧 IP，且不报错）。
+		// 丢弃重来；configure 极偶发，第二次几乎必然落在同一代。
 	}
-	m.trs[key] = tr
-	return tr, nil
+	return nil, fmt.Errorf("代理配置在构建连接池期间反复变更，本次放弃走代理")
 }
 
-// noteDialFailure 记下「该账号这次经代理没连上」。
+// commitTransport 把刚建好的 transport 写进缓存，写前比对配置代次。
+//
+// 返回 (缓存中属于当代的 tr, true) 表示可以用了；返回 false 表示构建期间
+// 配置换过代，调用方应丢弃 tr、按新快照重建。
+func (m *proxyManager) commitTransport(identity string, headerTimeout time.Duration, gen uint64, tr *http.Transport) (*http.Transport, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.gen != gen {
+		return nil, false
+	}
+	key := fmt.Sprintf("%s|%s", identity, headerTimeout)
+	if existing, ok := m.trs[key]; ok {
+		return existing, true
+	}
+	m.trs[key] = tr
+	return tr, true
+}
+
+// noteDialFailure 记下「这个身份这次经代理没连上」。
+//
+// 身份在这里再归一一次是幂等的（transportFor 首行已归一）：拨号回调是唯一
+// 调用点，归一留在函数里，别人将来克隆一条便道也不会漏。
 func (m *proxyManager) noteDialFailure(uid string) {
+	identity := m.identityFor(uid)
+	now := time.Now()
 	m.failMu.Lock()
 	if m.failedAt == nil {
 		m.failedAt = map[string]time.Time{}
 	}
-	m.failedAt[uid] = time.Now()
+	m.failedAt[identity] = now
+	if m.failWindow == nil {
+		m.failWindow = map[string]time.Time{}
+	}
+	for k, at := range m.failWindow {
+		if now.Sub(at) > proxyGlobalFailWindow {
+			delete(m.failWindow, k)
+		}
+	}
+	m.failWindow[identity] = now
+	if len(m.failWindow) >= proxyGlobalFailThreshold && !now.Before(m.degradedTill) {
+		m.degradedTill = now.Add(proxyGlobalDegradeFor)
+		log.Printf("[proxy] %s 内 %d 个身份建连失败，代理池整体降级至 %s，期间一律直连",
+			proxyGlobalFailWindow, len(m.failWindow), m.degradedTill.Format("15:04:05"))
+	}
 	m.failMu.Unlock()
 }
 
 // inFailCooldown 报告该账号是否处于「代理刚失败过、先走直连」的窗口。
 func (m *proxyManager) inFailCooldown(uid string) bool {
+	identity := m.identityFor(uid)
 	m.failMu.Lock()
 	defer m.failMu.Unlock()
-	at, ok := m.failedAt[uid]
+	at, ok := m.failedAt[identity]
 	if !ok {
 		return false
 	}
 	if time.Since(at) > proxyFailCooldown {
 		// 过期就地清理：下一个请求会重新尝试代理，代理恢复后自动回归。
-		delete(m.failedAt, uid)
+		delete(m.failedAt, identity)
 		return false
 	}
 	return true
+}
+
+// failCooldownUntil 返回该身份的冷却到期时刻（不在冷却里为零值）。
+//
+// 给只读状态接口用：只读 failedAt，不清理、不探测，失败一次就多一次写。
+func (m *proxyManager) failCooldownUntil(uid string) time.Time {
+	identity := m.identityFor(uid)
+	m.failMu.Lock()
+	defer m.failMu.Unlock()
+	at, ok := m.failedAt[identity]
+	if !ok {
+		return time.Time{}
+	}
+	until := at.Add(proxyFailCooldown)
+	if !time.Now().Before(until) {
+		return time.Time{}
+	}
+	return until
 }
 
 // dialFor 做实际拨号（含 DialTimeout）。
@@ -451,7 +655,25 @@ func (m *proxyManager) clientFor(uid string, headerTimeout, totalTimeout time.Du
 func (m *proxyManager) cachedEgress(uid string) string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.egress[uid].ip
+	// 缓存的键是归一身份（scope=all 下无账号请求共用 login 出口）：拿裸 uid
+	// 来查会永远查不到，上层便会以为「还没探测过」而反复触发探测。
+	return m.egress[m.cfg.identityFor(uid)].ip
+}
+
+// egressIdentity 取出口探测该用的身份；该身份此刻不配拥有出口时返回 false。
+//
+// 无账号的身份只在 scope=all 下存在：其余档位空 uid 根本走不到代理，
+// 给它探测出口只会白建一条 login 隧道、多记一份不会被读到的缓存。
+func (m *proxyManager) egressIdentity(uid string) (string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if !m.cfg.Enabled || m.epErr != nil || m.ep.host == "" {
+		return "", false
+	}
+	if !hasAccount(uid) && m.cfg.scopeMode() != ProxyScopeAll {
+		return "", false
+	}
+	return m.cfg.identityFor(uid), true
 }
 
 // EgressIP 返回账号的出口 IP；没有缓存就同步查一次。
@@ -459,28 +681,31 @@ func (m *proxyManager) cachedEgress(uid string) string {
 // 查不到返回 ""：日志里显示「出口=?」比编一个地址诚实——排障时错的地址
 // 会把排查方向带到别的机器上去。
 func (m *proxyManager) EgressIP(ctx context.Context, uid string) string {
-	if !m.usable() || uid == "" {
+	// 键统一用归一身份：裸 uid 在 scope=all 下会把同一个 login 出口记成两份
+	// （"" 与 "login"），既重复探测又让日志里的出口与真实隧道对不上。
+	identity, ok := m.egressIdentity(uid)
+	if !ok {
 		return ""
 	}
 	// 新鲜的直接用，不重复探测。注意这里判的是「新鲜」而不是「已知」：
 	// 已知但过期的值要触发一次刷新（出口恒定，刷新失败时再沿用旧值）。
 	m.mu.Lock()
-	if entry, ok := m.egress[uid]; ok && entry.ip != "" {
+	if entry, ok := m.egress[identity]; ok && entry.ip != "" {
 		if m.cfg.EgressTTL <= 0 || time.Since(entry.at) <= m.cfg.EgressTTL {
 			m.mu.Unlock()
 			return entry.ip
 		}
 	}
-	// 同一账号并发只探测一次，其余先拿已知值（可能为空）。
-	if m.probing[uid] {
-		known := m.egress[uid].ip
+	// 同一身份并发只探测一次，其余先拿已知值（可能为空）。
+	if m.probing[identity] {
+		known := m.egress[identity].ip
 		m.mu.Unlock()
 		return known
 	}
-	m.probing[uid] = true
+	m.probing[identity] = true
 	m.mu.Unlock()
 
-	ip, err := m.probeEgress(ctx, uid)
+	ip, err := m.probeEgress(ctx, identity)
 
 	m.mu.Lock()
 	if err != nil && ip == "" {
@@ -491,18 +716,18 @@ func (m *proxyManager) EgressIP(ctx context.Context, uid string) string {
 		// 实测，六个第三方 IP 回显站经这些出口全部超时（代理做了域名白名单，
 		// 只有目标站可达），于是日志里 11 个账号全显示「出口=?」，
 		// 恰好丢掉了「是哪个出口出事」这个唯一有用的信息。
-		if prev, ok := m.egress[uid]; ok && prev.ip != "" {
+		if prev, ok := m.egress[identity]; ok && prev.ip != "" {
 			ip = prev.ip
 		}
 	}
-	m.egress[uid] = egressEntry{ip: ip, at: time.Now(), err: err}
-	delete(m.probing, uid)
+	m.egress[identity] = egressEntry{ip: ip, at: time.Now(), err: err}
+	delete(m.probing, identity)
 	m.mu.Unlock()
 	if err != nil {
 		if ip != "" {
-			log.Printf("[proxy] 账号 %s 出口 IP 暂时查不到（沿用上次 %s）：%v", uid, ip, err)
+			log.Printf("[proxy] 账号 %s 出口 IP 暂时查不到（沿用上次 %s）：%v", identity, ip, err)
 		} else {
-			log.Printf("[proxy] 账号 %s 出口 IP 查询失败：%v", uid, err)
+			log.Printf("[proxy] 账号 %s 出口 IP 查询失败：%v", identity, err)
 		}
 	}
 	return ip
@@ -596,7 +821,12 @@ func uidOf(a *auth.Auth) string {
 
 // SetProxy 热更新代理配置。
 func (c *Client) SetProxy(cfg ProxyConfig) {
-	c.proxy.configure(cfg)
+	// 代理换了出口，Tier B 池里的连接仍绑在旧隧道上（拨号闭包捕获了旧配置），
+	// 必须整池作废重建；否则 full 档会绕过新配置继续用旧出口。
+	// 配置没变时不动池：面板每次保存都重建连接纯属抖动。
+	if c.proxy.configure(cfg) {
+		c.dropTierBPools()
+	}
 }
 
 // ProxyEnabled 报告代理是否生效（配置合法且启用）。

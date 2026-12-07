@@ -39,3 +39,22 @@ jobs:
 
       - name: build (linux/amd64)
         run: CGO_ENABLED=0 go build -trimpath -o /dev/null ./cmd/server
+
+  # 文档门禁：入口体积/死链/章节、方案登记覆盖、frontmatter ↔ 索引 ↔ 入口状态一致。
+  # fetch-depth: 0 是必需的——守卫要比「文档最后一次提交日期」，浅克隆下会取不到历史。
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: 状态一致性（漏跑 doc-sync 就红）
+        run: node tools/doc-sync.mjs --check
+
+      - name: 文档守卫
+        run: node tools/doc-guard.mjs

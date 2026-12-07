@@ -688,7 +688,49 @@ table.grid tbody tr:last-child td { border-bottom: 0; }
 .pill.bad { background: var(--bad-soft); color: var(--bad); }
 .pill.mono { font-family: var(--mono); }
 
+/* 调度开关：图标式 toggle。
+   文字按钮「禁用 / 启用」把状态藏在字面里，扫一列账号时看不出开关到底在哪边；
+   把手位置本身就是状态。关掉只影响选号，凭证与账号都保留。 */
+.switch {
+  position: relative;
+  flex: 0 0 auto;
+  width: 32px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--line-soft);
+  cursor: pointer;
+  transition: background .15s ease, border-color .15s ease;
+}
+.switch i {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, .22);
+  transition: transform .15s ease;
+}
+.switch.on { background: var(--ok); border-color: var(--ok); }
+.switch.on i { transform: translateX(14px); }
+.switch:hover { border-color: var(--ink-3); }
+.switch:disabled { opacity: .55; cursor: default; }
+.switch:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }
+
 .rowacts { display: flex; gap: 4px; flex-wrap: nowrap; }
+
+/* 状态列第二行的说明（冷却原因、上游报错原文）可以很长，不截断会溢到「在途」列
+   把数字盖住。整行已带 title，所以这里只做单行省略。 */
+#accounts-table .uid {
+  display: block;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .err-text {
   color: var(--bad);
   font-size: 11.5px;
@@ -782,6 +824,11 @@ textarea {
   font-size: 12px;
   line-height: 1.62;
 }
+/* 配置页字段最密，只靠 main.content 的左右内边距显得贴边：整页再补一层水平留白。 */
+#pane-config { padding: 0 10px; }
+/* 卡片（白板）自身没有内边距，配置内容原先直接贴着卡片边框：统一给 16px 水平内边。 */
+#pane-config .panel > #config-view { margin: 6px 16px 12px; }
+#config-form { padding: 0 16px; }
 #config-editor { min-height: 56vh; margin: 0 16px 12px; width: calc(100% - 32px); }
 #config-msg { padding: 0 16px 14px; }
 input[type="checkbox"] { accent-color: var(--accent); }

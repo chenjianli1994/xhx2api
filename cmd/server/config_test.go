@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rsfree/xhx2api/internal/upstream"
 )
 
 func TestStripJSONC(t *testing.T) {
@@ -63,7 +65,7 @@ func TestDefaults(t *testing.T) {
 	if cfg.Listen != "0.0.0.0:7867" {
 		t.Fatalf("默认监听 = %q", cfg.Listen)
 	}
-	if cfg.DefaultModel != "raccoon-8c4485" {
+	if cfg.DefaultModel != "sn-deepseek-v4-1-flash-1017" {
 		t.Fatalf("默认模型 = %q", cfg.DefaultModel)
 	}
 	if len(cfg.Schedule.CheckinHours) != 1 || cfg.Schedule.CheckinHours[0] != 9 {
@@ -83,6 +85,19 @@ func TestDefaults(t *testing.T) {
 	// 别名表要能让 gpt-4o 落到上游模型。
 	if cfg.Aliases["gpt-4o"] != "raccoon-chat-ml-5-5" {
 		t.Fatalf("别名表不对: %v", cfg.Aliases)
+	}
+	// 官方形状四键的默认值：档位默认关、自检默认关、正文默认不落、路径落运行时 data。
+	if cfg.Upstream.OfficialShape != "off" {
+		t.Fatalf("official_shape 默认 = %q, want off", cfg.Upstream.OfficialShape)
+	}
+	if cfg.Upstream.ShapeCapture {
+		t.Fatal("shape_capture 默认必须是关")
+	}
+	if cfg.Upstream.ShapeCaptureBody {
+		t.Fatal("shape_capture_body 默认必须是关（仓库红线：归档不含正文）")
+	}
+	if cfg.Upstream.ShapeCaptureFile != "./data/wire/gateway/chat.jsonl" {
+		t.Fatalf("shape_capture_file 默认 = %q", cfg.Upstream.ShapeCaptureFile)
 	}
 }
 
@@ -465,5 +480,257 @@ func TestSaveConfigDropsDeprecatedImagesModel(t *testing.T) {
 	}
 	if got["api_key"] == nil {
 		t.Fatalf("api_key 丢了:\n%s", raw)
+	}
+}
+
+// TestConfigDefaultsForRequestOptions（F34）：老配置里一个出站形状键都没有，
+// 升级后必须照样启动，并落到文档承诺的默认值。
+//
+// 这条守的是「升级即停机」的反面：新键全部有默认，且两个头名保持 nil（未配置），
+// 这样默认头名将来要换，老配置也会跟着换，而不是被写死的值钉在原地。
+func TestConfigDefaultsForRequestOptions(t *testing.T) {
+	cfg, err := ParseConfig([]byte(`{"api_key":"sk-test"}`))
+	if err != nil {
+		t.Fatalf("老配置应当能启动: %v", err)
+	}
+	if cfg.Upstream.SessionHeader != nil {
+		t.Fatalf("未配置时 session_header 必须是 nil（不是默认名）: %v", *cfg.Upstream.SessionHeader)
+	}
+	if cfg.Upstream.RequestHeader != nil {
+		t.Fatalf("未配置时 request_header 必须是 nil: %v", *cfg.Upstream.RequestHeader)
+	}
+	if cfg.Upstream.RequestGzip {
+		t.Fatal("request_gzip 默认必须是关")
+	}
+	if got := cfg.Upstream.RequestGzipMinBytes; got != 1024 {
+		t.Fatalf("gzip_min_bytes = %d, want 1024", got)
+	}
+	if got := cfg.Upstream.ReasoningFallback; got != upstream.ReasoningFallbackPromote {
+		t.Fatalf("reasoning_fallback = %q, want promote", got)
+	}
+	opts := requestOptionsOf(cfg)
+	if opts.SessionHeader != upstream.DefaultSessionHeader || opts.RequestHeader != upstream.DefaultRequestHeader {
+		t.Fatalf("nil 头名应解析成默认名，得到 %+v", opts)
+	}
+	if opts.Gzip || opts.GzipMinBytes != 1024 || opts.ReasoningFallback != upstream.ReasoningFallbackPromote {
+		t.Fatalf("出站形状默认值不对: %+v", opts)
+	}
+}
+
+// TestReplaceConfigKeepsRequestOptions（F35）：替换语义（JSON 编辑器整份提交）
+// 必须把五个键原样落盘，重解析后不变形。
+//
+// 重点是两个头名的 ""：它是「这个头不发」的显式声明。落盘或重解析任一步把它
+// 归一成默认名，关停开关就被静默打开了——而关停正是上游风控升级时的第一条缓解。
+func TestReplaceConfigKeepsRequestOptions(t *testing.T) {
+	path := t.TempDir() + "/config.json"
+	if err := os.WriteFile(path, []byte(`{"api_key":"sk-test"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"api_key":"sk-test","upstream":{"session_header":"","request_header":"X-Foo",` +
+		`"request_gzip":true,"request_gzip_min_bytes":4096,"reasoning_fallback":"error"}}`
+	next, _, err := ReplaceConfig(path, []byte(body))
+	if err != nil {
+		t.Fatalf("ReplaceConfig: %v", err)
+	}
+	if next.Upstream.SessionHeader == nil || *next.Upstream.SessionHeader != "" {
+		t.Fatalf("session_header 的空串被改了: %v", next.Upstream.SessionHeader)
+	}
+	if next.Upstream.RequestHeader == nil || *next.Upstream.RequestHeader != "X-Foo" {
+		t.Fatalf("request_header 没落盘: %v", next.Upstream.RequestHeader)
+	}
+	if !next.Upstream.RequestGzip || next.Upstream.RequestGzipMinBytes != 4096 {
+		t.Fatalf("gzip 设置没落盘: %+v", next.Upstream)
+	}
+	if next.Upstream.ReasoningFallback != upstream.ReasoningFallbackError {
+		t.Fatalf("reasoning_fallback = %q, want error", next.Upstream.ReasoningFallback)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 磁盘上必须是 ""（显式关掉），不能是 null（未配置），两者语义不同。
+	if !strings.Contains(string(raw), `"session_header": ""`) && !strings.Contains(string(raw), `"session_header":""`) {
+		t.Fatalf("落盘后 session_header 不是空串:\n%s", raw)
+	}
+	// 再从磁盘读一遍：applyDefaults 不能在重解析时把 "" 救回默认名。
+	reread, err := ParseConfig(raw)
+	if err != nil {
+		t.Fatalf("重解析: %v", err)
+	}
+	if reread.Upstream.SessionHeader == nil || *reread.Upstream.SessionHeader != "" {
+		t.Fatalf("重解析后空串被归一了: %v", reread.Upstream.SessionHeader)
+	}
+}
+
+// TestHeaderNameTriState（F41）：头名三态的表驱动回归。
+//
+// 四行覆盖「未配置 / 显式关掉 / 改名 / JSON null」，断言的是**落盘后的解析结果**
+// 与**实际发给上游的头名**两件事，因为这两件事以前被同一段 or 习惯混成一件。
+func TestHeaderNameTriState(t *testing.T) {
+	cases := []struct {
+		name      string
+		body      string
+		wantChain string // requestOptionsOf 之后的生效头名
+		wantNil   bool   // 解析后是否仍是「未配置」
+	}{
+		{"absent", `{"api_key":"k"}`, upstream.DefaultSessionHeader, true},
+		{"empty", `{"api_key":"k","upstream":{"session_header":""}}`, "", false},
+		{"custom", `{"api_key":"k","upstream":{"session_header":"X-Foo"}}`, "X-Foo", false},
+		{"null", `{"api_key":"k","upstream":{"session_header":null}}`, upstream.DefaultSessionHeader, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := ParseConfig([]byte(tc.body))
+			if err != nil {
+				t.Fatalf("ParseConfig: %v", err)
+			}
+			if gotNil := cfg.Upstream.SessionHeader == nil; gotNil != tc.wantNil {
+				t.Fatalf("SessionHeader 是否未配置 = %v, want %v (%v)", gotNil, tc.wantNil, cfg.Upstream.SessionHeader)
+			}
+			if got := headerNameOf(cfg.Upstream.SessionHeader, upstream.DefaultSessionHeader); got != tc.wantChain {
+				t.Fatalf("生效头名 = %q, want %q", got, tc.wantChain)
+			}
+		})
+	}
+}
+
+// TestOfficialShapeValidate：official_shape 写错值必须在 ParseConfig 阶段报错并
+// 点出键名——静默回落成 off 会让「配了 http 却没生效」无从排查。
+func TestOfficialShapeValidate(t *testing.T) {
+	_, err := ParseConfig([]byte(`{"upstream":{"official_shape":"h1"}}`))
+	if err == nil {
+		t.Fatal("非法 official_shape 应当被拒绝")
+	}
+	if !strings.Contains(err.Error(), "upstream.official_shape") {
+		t.Fatalf("错误信息应点出键名: %v", err)
+	}
+	// 合法档位要通过。
+	cfg, err := ParseConfig([]byte(`{"upstream":{"official_shape":"full"}}`))
+	if err != nil {
+		t.Fatalf("official_shape=full 应当通过: %v", err)
+	}
+	if cfg.Upstream.OfficialShape != "full" {
+		t.Fatalf("official_shape = %q, want full", cfg.Upstream.OfficialShape)
+	}
+}
+
+// TestOfficialShapeEnvBypass：applyEnv 在 validate 之后执行，所以 env 注入的非法
+// 值拦不住——这是预期行为。消费侧靠 upstream.ParseShape 把它降级成 off，本测试
+// 锁住「配置层放行、消费层降级」这条分工。
+func TestOfficialShapeEnvBypass(t *testing.T) {
+	t.Setenv("XHX_UPSTREAM_OFFICIAL_SHAPE", "bogus")
+	cfg, err := ParseConfig([]byte(`{"api_key":"sk-test"}`))
+	if err != nil {
+		t.Fatalf("env 非法值不该让 ParseConfig 失败（env 在 validate 之后）: %v", err)
+	}
+	if cfg.Upstream.OfficialShape != "bogus" {
+		t.Fatalf("env 覆盖没生效: %q", cfg.Upstream.OfficialShape)
+	}
+	if got := requestOptionsOf(cfg).Shape; got != upstream.ShapeOff {
+		t.Fatalf("消费侧应把非法档位降级为 off，得到 %q", got)
+	}
+}
+
+// TestReplaceConfigKeepsShapeCapture：replace 模式（JSON 编辑器整份提交）下，
+// 四个形状自检键必须原样落盘、重解析不变形。
+//
+// 注意 replace 是「已知键没提到就是删除」：面板编辑器提交的是整份配置、会带上
+// 这四个键，本测试模拟的就是这条真实路径，防止它们被 applyDefaults 归一或丢失。
+func TestReplaceConfigKeepsShapeCapture(t *testing.T) {
+	path := t.TempDir() + "/config.json"
+	cur := `{"api_key":"sk-test","upstream":{"official_shape":"http","shape_capture":true,` +
+		`"shape_capture_file":"./data/wire/x.jsonl","shape_capture_body":true}}`
+	if err := os.WriteFile(path, []byte(cur), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 面板整份提交：改 timeout，同时带上磁盘上已有的四个键。
+	body := `{"api_key":"sk-test","upstream":{"timeout_seconds":30,"official_shape":"http",` +
+		`"shape_capture":true,"shape_capture_file":"./data/wire/x.jsonl","shape_capture_body":true}}`
+	next, _, err := ReplaceConfig(path, []byte(body))
+	if err != nil {
+		t.Fatalf("ReplaceConfig: %v", err)
+	}
+	if next.Upstream.OfficialShape != "http" {
+		t.Fatalf("official_shape 丢了: %q", next.Upstream.OfficialShape)
+	}
+	if !next.Upstream.ShapeCapture {
+		t.Fatal("shape_capture 丢了")
+	}
+	if next.Upstream.ShapeCaptureFile != "./data/wire/x.jsonl" {
+		t.Fatalf("shape_capture_file 丢了: %q", next.Upstream.ShapeCaptureFile)
+	}
+	if !next.Upstream.ShapeCaptureBody {
+		t.Fatal("shape_capture_body 丢了")
+	}
+	// 从磁盘回读：四个键仍要原样保留（不被 applyDefaults 归一）。
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reread, err := ParseConfig(raw)
+	if err != nil {
+		t.Fatalf("重解析: %v", err)
+	}
+	if reread.Upstream.OfficialShape != "http" ||
+		!reread.Upstream.ShapeCapture ||
+		reread.Upstream.ShapeCaptureFile != "./data/wire/x.jsonl" ||
+		!reread.Upstream.ShapeCaptureBody {
+		t.Fatalf("落盘回读后四个键变形: %+v", reread.Upstream)
+	}
+}
+
+// TestSaveConfigMergesShapeKeys：面板「表单」保存走的是 merge 语义（SaveConfig），
+// 与 JSON 编辑器的 replace 不同——表单没提交的键必须留在磁盘上。
+//
+// 四个形状键在面板 CONFIG_SCHEMA 里都有字段，因此每次表单保存都会提交它们；
+// 本测试锁住「提交值生效 + 其它键不动」，防止灰度开关被面板保存悄悄清回默认。
+func TestSaveConfigMergesShapeKeys(t *testing.T) {
+	path := t.TempDir() + "/config.json"
+	cur := `{"api_key":"sk-test","upstream":{"request_gzip":true,"timeout_seconds":120,` +
+		`"official_shape":"off","shape_capture":false,` +
+		`"shape_capture_file":"./data/wire/x.jsonl","shape_capture_body":false}}`
+	if err := os.WriteFile(path, []byte(cur), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 表单提交：灰度开到 http、打开自检落盘、正文仍关；不带 request_gzip / timeout_seconds。
+	body := `{"api_key":"sk-test","upstream":{"official_shape":"http","shape_capture":true,` +
+		`"shape_capture_file":"./data/wire/gateway/chat.jsonl","shape_capture_body":false}}`
+	next, _, err := SaveConfig(path, []byte(body))
+	if err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	if next.Upstream.OfficialShape != "http" {
+		t.Fatalf("official_shape 提交没生效: %q", next.Upstream.OfficialShape)
+	}
+	if !next.Upstream.ShapeCapture {
+		t.Fatal("shape_capture 提交没生效")
+	}
+	if next.Upstream.ShapeCaptureFile != "./data/wire/gateway/chat.jsonl" {
+		t.Fatalf("shape_capture_file = %q", next.Upstream.ShapeCaptureFile)
+	}
+	if next.Upstream.ShapeCaptureBody {
+		t.Fatal("shape_capture_body 被意外打开（正文落盘默认必须关）")
+	}
+	// merge 语义：表单没提交的键必须原样留着。
+	if !next.Upstream.RequestGzip {
+		t.Fatal("表单未提交的 request_gzip 被清掉了")
+	}
+	if next.Upstream.TimeoutSeconds != 120 {
+		t.Fatalf("表单未提交的 timeout_seconds 被改: %d", next.Upstream.TimeoutSeconds)
+	}
+	// 从磁盘回读，确认落盘内容同样成立。
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reread, err := ParseConfig(raw)
+	if err != nil {
+		t.Fatalf("重解析: %v", err)
+	}
+	if reread.Upstream.OfficialShape != "http" || !reread.Upstream.ShapeCapture ||
+		reread.Upstream.ShapeCaptureFile != "./data/wire/gateway/chat.jsonl" ||
+		reread.Upstream.ShapeCaptureBody || !reread.Upstream.RequestGzip {
+		t.Fatalf("落盘回读后状态不符: %+v", reread.Upstream)
 	}
 }

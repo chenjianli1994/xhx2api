@@ -292,13 +292,16 @@ func chatToResponses(obj map[string]any, model string) map[string]any {
 	if message == nil {
 		message = map[string]any{}
 	}
-	if reasoning, _ := message["reasoning_content"].(string); reasoning != "" {
+	reasoning, _ := message["reasoning_content"].(string)
+	text, _ := message["content"].(string)
+	// promote 兜底把思考原文原样写进 content 时，两者一字不差：只保留 message 项。
+	// 同一段文字既当 reasoning summary 又当 output_text 会在客户端显示两遍。
+	if strings.TrimSpace(reasoning) != "" && strings.TrimSpace(reasoning) != strings.TrimSpace(text) {
 		output = append(output, map[string]any{
 			"type": "reasoning", "id": "rs_" + randomHex(16), "status": "completed",
 			"summary": []any{map[string]any{"type": "summary_text", "text": reasoning}},
 		})
 	}
-	text, _ := message["content"].(string)
 	if text != "" {
 		output = append(output, map[string]any{
 			"type": "message", "id": "msg_" + randomHex(16), "status": "completed", "role": "assistant",
@@ -518,6 +521,10 @@ type responsesStream struct {
 	stopReason string
 	promptTok  int64
 	completTok int64
+
+	// suppressText 表示已判定「接下来的正文就是刚才那段 reasoning 的原文」
+	// （promote 兜底），不再重复发 output_text.delta。
+	suppressText bool
 }
 
 type respToolItem struct {
@@ -616,13 +623,7 @@ func (s *responsesStream) onChunk(chunk map[string]any) {
 		})
 	}
 	if text, ok := delta["content"].(string); ok && text != "" {
-		s.closeReasoning()
-		s.openText()
-		s.text.WriteString(text)
-		s.emit("response.output_text.delta", map[string]any{
-			"type": "response.output_text.delta", "item_id": s.textItemID,
-			"output_index": s.textIndex, "content_index": 0, "delta": text,
-		})
+		s.onTextDelta(text)
 	}
 	if calls, ok := delta["tool_calls"].([]any); ok {
 		for _, raw := range calls {
@@ -634,6 +635,41 @@ func (s *responsesStream) onChunk(chunk map[string]any) {
 			s.onToolDelta(index, call)
 		}
 	}
+}
+
+// onTextDelta 输出正文增量，并抑制 promote 造成的「思考原文再来一遍」。
+//
+// 判据与非流式 chatToResponses、Anthropic 侧 chatToAnthropicMessage 一致：
+// 累积的 reasoning 与累积的 content trim 后相等就吞掉整段正文。增量是分片的，
+// 只能按累积比较；若之后真有更长的正文（比思考长），补发多出的尾巴并退出抑制态。
+func (s *responsesStream) onTextDelta(text string) {
+	s.text.WriteString(text)
+	trimmedText := strings.TrimSpace(s.text.String())
+	trimmedReason := strings.TrimSpace(s.reason.String())
+	if s.suppressText {
+		rest := strings.TrimPrefix(trimmedText, trimmedReason)
+		if rest == "" {
+			return
+		}
+		s.suppressText = false
+		s.openText()
+		s.emit("response.output_text.delta", map[string]any{
+			"type": "response.output_text.delta", "item_id": s.textItemID,
+			"output_index": s.textIndex, "content_index": 0, "delta": rest,
+		})
+		return
+	}
+	if trimmedReason != "" && trimmedText == trimmedReason {
+		s.suppressText = true
+		s.closeReasoning()
+		return
+	}
+	s.closeReasoning()
+	s.openText()
+	s.emit("response.output_text.delta", map[string]any{
+		"type": "response.output_text.delta", "item_id": s.textItemID,
+		"output_index": s.textIndex, "content_index": 0, "delta": text,
+	})
 }
 
 // openText 声明 text 输出项。

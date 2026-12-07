@@ -107,7 +107,11 @@ type Entry struct {
 	Fail          int64   `json:"fail"`
 	AvgLatencyMS  int64   `json:"avg_latency_ms"`
 	SessionDead   int     `json:"session_dead"`
-	Weight        float64 `json:"weight"`
+	// Weight 是当前生效的权重（闲置补偿 × 手写权重 × 积分净增倍率），
+	// 只在 weighted_random 策略下影响选号；面板「权重」列显示的就是它。
+	Weight       float64 `json:"weight"`
+	WeightManual float64 `json:"weight_manual"`
+	CreditMult   float64 `json:"credit_mult"`
 	ExpiresAt     int64   `json:"expires_at"`
 	ImportedAt    string  `json:"imported_at,omitempty"`
 	FilePath      string  `json:"file,omitempty"`
@@ -136,6 +140,11 @@ type Pool struct {
 	order  []string // 稳定顺序（按导入顺序），决定轮转起点
 	states map[string]*State
 	cursor int
+
+	// creditMult 是按账号取「积分净增倍率」的钩子（由 main 注入 usage/权重计划）。
+	// nil = 不启用（倍率恒 1）。放在函数里而不是 import usage，是为了保持
+	// pool 不依赖 usage/creditweight：pool 只认识「一个 uid → 一个倍率」。
+	creditMult func(uid string) float64
 
 	dirtyMu sync.Mutex
 	dirty   bool
@@ -206,6 +215,28 @@ func (p *Pool) Configure(fn func(*Config)) {
 	defer p.mu.Unlock()
 	fn(&p.cfg)
 	p.cfg = normalizeConfig(p.cfg)
+}
+
+// SetCreditMultiplier 注入「账号今日积分净增 → 权重倍率」的函数（nil = 关闭）。
+//
+// 面板改权重计划后不需要重新注入：函数内部自己读最新计划与当天净增，
+// 这样选号路径上永远是热数据，不会出现「面板改了、选号还是旧倍率」。
+func (p *Pool) SetCreditMultiplier(fn func(uid string) float64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.creditMult = fn
+}
+
+// creditMultiplierLocked 取某账号当前倍率（调用方持锁；无钩子时 1）。
+func (p *Pool) creditMultiplierLocked(uid string) float64 {
+	if p.creditMult == nil {
+		return 1
+	}
+	m := p.creditMult(uid)
+	if m <= 0 {
+		return MinManualWeight
+	}
+	return ClampF(m, MinManualWeight, MaxManualWeight)
 }
 
 // SyncToDir 与 auths 目录对齐：新账号加入、已删除文件账号剔除（状态保留）。
@@ -547,8 +578,14 @@ func (p *Pool) pickLeastInflight(candidates []string, inflight map[string]int) s
 	return p.pickRoundRobin(tied)
 }
 
-// weightOf 计算权重：基础 1.0 + 闲置时长补偿，上限 IdleWeightMax。
-// 刚被冷却/熔断过的号闲置最久，权重最高，恢复后优先补偿。
+// weightOf 计算权重：闲置补偿（基础项）× 手写权重 × 积分净增倍率。
+//
+// 三个因子分开的理由：
+//   - 闲置补偿是**自动**的公平性（刚冷却完的号最久没用，该优先补偿）；
+//   - 手写权重是**人工**意图（这个号额度多 / 想少用）；
+//   - 积分净增倍率是**上游反馈**（今天赚得多说明这个号健康、能多喂）。
+// 先算出闲置项并按其上限钳制，再乘后两个因子——否则 5 的闲置上限会把
+// 手写权重 10 直接吃掉，设置看起来「不生效」。
 func (p *Pool) weightOf(st *State, now time.Time) float64 {
 	w := 1.0
 	if st.LastUsed > 0 {
@@ -564,6 +601,11 @@ func (p *Pool) weightOf(st *State, now time.Time) float64 {
 	}
 	if w > p.cfg.IdleWeightMax {
 		w = p.cfg.IdleWeightMax
+	}
+	w *= NormalizeWeight(st.WeightManual)
+	w *= p.creditMultiplierLocked(st.UID)
+	if limit := MaxManualWeight * p.cfg.IdleWeightMax; w > limit {
+		w = limit
 	}
 	if w < 0.05 {
 		w = 0.05
@@ -755,7 +797,9 @@ func (p *Pool) List() []Entry {
 			LastUsed: st.LastUsed, LastSuccess: st.LastSuccess,
 			Total: st.Total, Success: st.Success, Fail: st.Fail,
 			AvgLatencyMS: st.AvgLatencyMS, SessionDead: st.SessionDead,
-			Weight:    round2(p.weightOf(st, now)),
+			Weight:       round2(p.weightOf(st, now)),
+			WeightManual: NormalizeWeight(st.WeightManual),
+			CreditMult:   round2(p.creditMultiplierLocked(uid)),
 			ExpiresAt: snap.ExpiresAt, ImportedAt: snap.ImportedAt,
 			FilePath: a.FilePath, HasRefresh: snap.RefreshToken != "",
 			DeviceBound: snap.DeviceBound,

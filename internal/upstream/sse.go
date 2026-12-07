@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"sort"
 	"strings"
@@ -56,6 +57,82 @@ func ReasoningExhausted(obj map[string]any) bool {
 	return strings.TrimSpace(r) != ""
 }
 
+// EmptyContentWithReasoning 判断一次非流式结果是否「正文空白、但思考非空」。
+//
+// 与 ReasoningExhausted 的唯一区别是不看 finish_reason：那个函数守的是
+// length 截断语义，而 stop + 空正文 + 有思考同样是空回复——上游不报错，客户端
+// 只拿到一个空字符串。非流式出口要用本函数决定「补发思考还是报错」，才能和
+// 流式侧的 promote 判据（content=="" && reasoning!="" && 无 tools）保持一致。
+//
+// 有工具调用时正文本来就该为空，不算空回复。
+func EmptyContentWithReasoning(obj map[string]any) bool {
+	choices, _ := obj["choices"].([]any)
+	if len(choices) == 0 {
+		return false
+	}
+	choice, _ := choices[0].(map[string]any)
+	if choice == nil {
+		return false
+	}
+	msg, _ := choice["message"].(map[string]any)
+	if msg == nil {
+		return false
+	}
+	if tools, _ := msg["tool_calls"].([]any); len(tools) > 0 {
+		return false
+	}
+	if tools, _ := choice["tool_calls"].([]any); len(tools) > 0 {
+		return false
+	}
+	if c, _ := msg["content"].(string); strings.TrimSpace(c) != "" {
+		return false
+	}
+	// 思考字段的三种叫法与去标签口径都对齐 PromoteReasoningMessage：
+	// 只有标签、没有实质文字时补发不出正文，不属于「有思考」。
+	for _, key := range []string{"reasoning_content", "reasoning", "thinking"} {
+		raw, _ := msg[key].(string)
+		if strings.TrimSpace(stripThinkingTags(raw)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// PromoteReasoningMessage 就地改写非流式结果：正文为空、但有思考原文时，把思考
+// 写进 choices[0].message.content，让客户端拿到一份可用文本而不是空回复。
+//
+// 返回 true 表示发生了改写（调用方据此决定返回 200 而不是 reasoning_exhausted 的
+// 502）。finish_reason 一律保持上游原值：改写它是向客户端谎报「本次没被截断」，
+// 会破坏截断的可观测性。思考去标签后为空白时不改写。
+func PromoteReasoningMessage(obj map[string]any) bool {
+	choices, _ := obj["choices"].([]any)
+	if len(choices) == 0 {
+		return false
+	}
+	choice, _ := choices[0].(map[string]any)
+	if choice == nil {
+		return false
+	}
+	msg, _ := choice["message"].(map[string]any)
+	if msg == nil {
+		return false
+	}
+	if c, _ := msg["content"].(string); strings.TrimSpace(c) != "" {
+		return false
+	}
+	// reasoning_content 是上游正常字段，reasoning/thinking 是部分客户端的叫法。
+	for _, key := range []string{"reasoning_content", "reasoning", "thinking"} {
+		raw, _ := msg[key].(string)
+		text := stripThinkingTags(raw)
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		msg["content"] = text
+		return true
+	}
+	return false
+}
+
 // StreamError 是流内业务错误（HTTP 200 但帧里是 error）。
 type StreamError struct {
 	KindValue      ErrKind
@@ -64,6 +141,9 @@ type StreamError struct {
 	RetryAfterSecs int64
 	// ServiceUnavailable = serviceAvailable:false：此刻排不上，等也没用。
 	ServiceUnavailable bool
+	// BizCode 是错误帧里带的业务码（如 200109）；0 = 未知。
+	// 只进日志 / 面板 last_error / trace，不进公开错误体。
+	BizCode int
 }
 
 func (e *StreamError) Error() string {
@@ -74,9 +154,13 @@ func (e *StreamError) Error() string {
 func (e *StreamError) Kind() ErrKind { return e.KindValue }
 
 // AsError 把流错误摊成统一的 *Error，便于上层用一条错误策略处理。
+//
+// BizCode 必须显式复制：流内错误帧与 Aggregate 两条路径都靠这里把码带到 *Error，
+// 漏一行就等于整条流式链路的业务码全丢。
 func (e *StreamError) AsError() *Error {
 	return &Error{Kind: e.KindValue, Status: e.Status, Msg: e.Msg,
-		RetryAfterSecs: e.RetryAfterSecs, ServiceUnavailable: e.ServiceUnavailable}
+		RetryAfterSecs: e.RetryAfterSecs, ServiceUnavailable: e.ServiceUnavailable,
+		BizCode: e.BizCode}
 }
 
 // sseEventKind 是一行 SSE 的语义分类。
@@ -101,6 +185,8 @@ type sseEvent struct {
 	RetryAfterSecs int64
 	// ServiceUnavailable = serviceAvailable:false。
 	ServiceUnavailable bool
+	// BizCode 是错误帧里的业务码（如 200109），0 = 帧里没给。
+	BizCode int
 }
 
 // lineBuffer 按字节缓冲 SSE 行：只在完整行上解码，避免把多字节字符切坏。
@@ -162,7 +248,8 @@ func parseSSELine(data string) sseEvent {
 		class := classifyErrorText(raw)
 		return sseEvent{Kind: sseError, Status: statusOfError(chunk, errObj), Class: class,
 			Raw: truncate(raw, 500), Message: messageOf(class),
-			RetryAfterSecs: retryAfterOf(raw), ServiceUnavailable: queueUnavailable(raw)}
+			RetryAfterSecs: retryAfterOf(raw), ServiceUnavailable: queueUnavailable(raw),
+			BizCode: bizCodeOfError(chunk, errObj)}
 	}
 	if code, ok := intOf(chunk["code"]); ok && code != 0 {
 		class := classifyErrorText(trimmed)
@@ -175,9 +262,23 @@ func parseSSELine(data string) sseEvent {
 			msg = messageOf(class)
 		}
 		return sseEvent{Kind: sseError, Status: status, Class: class, Raw: truncate(trimmed, 500),
-			Message: msg, RetryAfterSecs: retryAfterOf(trimmed), ServiceUnavailable: queueUnavailable(trimmed)}
+			Message: msg, RetryAfterSecs: retryAfterOf(trimmed), ServiceUnavailable: queueUnavailable(trimmed),
+			BizCode: code}
 	}
 	return sseEvent{Kind: sseChunk, Chunk: chunk}
+}
+
+// bizCodeOfError 取错误帧里的业务码：先看 error 对象，再看信封顶层。
+//
+// 上游两种形态都有：{"error":{"code":200109,...}} 与 {"code":200109,"message":...}。
+// 非数字 code（如 "invalid_request_error"）不当作业务码，返回 0。
+func bizCodeOfError(chunk, errObj map[string]any) int {
+	for _, src := range []map[string]any{errObj, chunk} {
+		if n, ok := intOf(src["code"]); ok && n > 0 {
+			return n
+		}
+	}
+	return 0
 }
 
 // statusOfError 取错误对象里的状态码（没有就按分类给）。
@@ -442,7 +543,8 @@ func Aggregate(r io.Reader, model string) (map[string]any, error) {
 		switch event.Kind {
 		case sseError:
 			return nil, true, (&StreamError{KindValue: event.Class, Status: event.Status, Msg: event.Raw,
-				RetryAfterSecs: event.RetryAfterSecs, ServiceUnavailable: event.ServiceUnavailable}).AsError()
+				RetryAfterSecs: event.RetryAfterSecs, ServiceUnavailable: event.ServiceUnavailable,
+				BizCode: event.BizCode}).AsError()
 		case sseDone:
 			if !acc.sawAny {
 				return nil, true, ErrEmptyStream
@@ -499,6 +601,15 @@ func Stream(w http.ResponseWriter, r io.Reader, model string) error {
 // model 是客户端请求的模型名：上游会把帧里的 model 换成它的内部名，出站帧
 // 必须改回来（否则客户端会看到 "raccoon-8c4485" 这种它不认识的名字）。
 func StreamWithError(w http.ResponseWriter, r io.Reader, onErr func(*StreamError), model string) (map[string]any, error) {
+	return StreamWithErrorMode(w, r, onErr, model, true)
+}
+
+// StreamWithErrorMode 是 StreamWithError 的全量形态：promote 指定思考兜底模式。
+//
+// 默认值（promote=true）与 upstream.reasoning_fallback 的默认值一致；调用方手里
+// 有 *Client 时应传 RequestOpts().PromoteReasoning()，这样配置切到 error 才生效。
+func StreamWithErrorMode(w http.ResponseWriter, r io.Reader, onErr func(*StreamError),
+	model string, promote bool) (map[string]any, error) {
 	fl, _ := w.(http.Flusher)
 	var wrote bool
 	ensureHeaders := func() {
@@ -586,7 +697,8 @@ func StreamWithError(w http.ResponseWriter, r io.Reader, onErr func(*StreamError
 		switch event.Kind {
 		case sseError:
 			se := &StreamError{KindValue: event.Class, Status: event.Status, Msg: event.Message,
-				RetryAfterSecs: event.RetryAfterSecs, ServiceUnavailable: event.ServiceUnavailable}
+				RetryAfterSecs: event.RetryAfterSecs, ServiceUnavailable: event.ServiceUnavailable,
+				BizCode: event.BizCode}
 			if onErr != nil {
 				onErr(se)
 			}
@@ -614,7 +726,8 @@ func StreamWithError(w http.ResponseWriter, r io.Reader, onErr func(*StreamError
 				// 思考链机械复读：模型侧问题，不罚号，但要把这段流掐掉——
 				// 否则客户端会一直等一段永远重复的思考。
 				se := &StreamError{KindValue: ErrReasoningLoop, Status: 502,
-					Msg: "思考链复读（" + hit.Kind + "：" + hit.Detail + "），已中断本次生成"}
+					Msg:     "思考链复读（" + hit.Kind + "：" + hit.Detail + "），已中断本次生成",
+					BizCode: 0} // 网关自造错误：没有上游业务码，不许复制别人的
 				if onErr != nil {
 					onErr(se)
 				}
@@ -660,7 +773,7 @@ func StreamWithError(w http.ResponseWriter, r io.Reader, onErr func(*StreamError
 					return nil, herr
 				}
 				if stop {
-					return finishStream(acc, send, done, fail)
+					return finishStream(acc, send, done, fail, promote)
 				}
 			}
 		}
@@ -671,10 +784,10 @@ func StreamWithError(w http.ResponseWriter, r io.Reader, onErr func(*StreamError
 					return nil, herr
 				}
 				if stop {
-					return finishStream(acc, send, done, fail)
+					return finishStream(acc, send, done, fail, promote)
 				}
 			}
-			return finishStream(acc, send, done, fail)
+			return finishStream(acc, send, done, fail, promote)
 		}
 		if err != nil {
 			return nil, err
@@ -702,8 +815,12 @@ func publicStreamError(k ErrKind) (code, typ, msg string) {
 
 // finishStream 收尾：空流报错（调用方还能换号）、缺终态按截断报错，
 // 否则补 finish_reason 与 [DONE]。
+//
+// promote 来自调用方的 thinking 兜底配置：正文为空但有思考时，把思考原文补发成
+// 一帧正文再收尾。判据**不看 finish 值**——stop 与 length 都会出现「只有思考没有
+// 正文」，把它写死成 length 会让 stop 场景继续静默返回空回复。
 func finishStream(acc *accumulator, send func(map[string]any, string) error, done func() error,
-	fail func(code, typ, msg string)) (map[string]any, error) {
+	fail func(code, typ, msg string), promote bool) (map[string]any, error) {
 	if !acc.sawAny && acc.finish == "" {
 		return nil, ErrEmptyStream
 	}
@@ -718,8 +835,29 @@ func finishStream(acc *accumulator, send func(map[string]any, string) error, don
 		finish = "tool_calls"
 	}
 	// 思考吃光额度：正文一个字都没有，只发了思考。这时代码层面没有 error，
-	// 客户端会收到一个「空的正常回复」。补一帧 error 说清楚，比静默空响好。
-	if finish == "length" && acc.content.Len() == 0 && acc.reasoning.Len() > 0 && len(acc.tools) == 0 {
+	// 客户端会收到一个「空的正常回复」。
+	if acc.content.Len() == 0 && acc.reasoning.Len() > 0 && len(acc.tools) == 0 {
+		if promote {
+			// reasoning 在 add 时已剥过标签，这里再剥一次是给「标签被拆到多个
+			// delta 里」的残留善后；去标签后只剩空白＝没有可补的正文，回落报错。
+			text := stripThinkingTags(acc.reasoning.String())
+			if strings.TrimSpace(text) != "" {
+				log.Printf("[sse] 正文为空、思考非空，已把思考原文补发为正文（finish_reason=%s，%d 字）",
+					finish, len([]rune(text)))
+				// 帧序固定：角色帧（send 内部惰性补写）→ 补发帧 → finish 帧 → [DONE]。
+				// 补发帧不带 finish_reason，否则客户端会提前认定流结束。
+				if err := send(map[string]any{"content": text}, ""); err != nil {
+					return nil, err
+				}
+				if err := send(map[string]any{}, finish); err != nil {
+					return nil, err
+				}
+				if err := done(); err != nil {
+					return nil, err
+				}
+				return acc.usage, nil
+			}
+		}
 		fail("reasoning_exhausted", "invalid_request_error",
 			"思考耗尽输出额度：模型把 max_tokens 全用于思考，正文为空。请提高 max_tokens 后重试")
 		return acc.usage, ErrReasoningExhausted

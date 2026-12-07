@@ -57,7 +57,7 @@ func TestBindDeviceSendsOfficialShape(t *testing.T) {
 	// 四个头是官方客户端固定带的，服务端用它们做一致性校验
 	for name, want := range map[string]string{
 		"X-Client-Platform": "desktop-windows",
-		"X-Client-Version":  "v1.1.0",
+		"X-Client-Version":  DefaultClientVersion,
 	} {
 		if v := gotHeader.Get(name); v != want {
 			t.Errorf("%s = %q，应为 %q", name, v, want)

@@ -10,6 +10,12 @@ config.json
 /server
 /dist/
 *.test
+# 本机部署产物：Windows 二进制与 pid 文件，随打随生，不进版本库
+*.exe
+*.pid
+
+# CodeGraph 索引（本机码上检索缓存，可由 codegraph init 重建）
+.codegraph/
 
 # 生成的图片产物（体积大、随时可再生，不该进版本库）
 generated-images/
@@ -26,3 +32,9 @@ generated-images/
 # Python 探针脚本的字节码
 __pycache__/
 *.pyc
+
+# 官方客户端抓包原始数据：含真实 JWT、账号 uid 与用户会话正文，只留在本机。
+# 复用价值在脚本（capture_addon.py / forwarder.py / diff_requests.py 等），不在这些产物。
+testdata/wire/official/capture.jsonl
+testdata/wire/official/chat_request_raw.json
+testdata/wire/official/forward.jsonl

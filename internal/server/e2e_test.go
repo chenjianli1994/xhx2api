@@ -64,6 +64,12 @@ type testEnv struct {
 
 // setupEnv 建测试装置。fakeHandler 处理 /api/web/llm/v2/chat/completions。
 func setupEnv(t *testing.T, fakeHandler http.HandlerFunc, uids ...string) *testEnv {
+	return setupEnvWith(t, fakeHandler, nil, uids...)
+}
+
+// setupEnvWith 允许测试改写 Handler 配置（例如打开出站清洗）。
+// 单开一个入口而不是给 setupEnv 加选参：调用点有上百处，改签名要全仓改。
+func setupEnvWith(t *testing.T, fakeHandler http.HandlerFunc, mutate func(*Config), uids ...string) *testEnv {
 	t.Helper()
 	env := &testEnv{}
 	mux := http.NewServeMux()
@@ -196,7 +202,7 @@ func setupEnv(t *testing.T, fakeHandler http.HandlerFunc, uids ...string) *testE
 	t.Cleanup(router.Close)
 	// 请求账本常开：抓「记账」类行为的测试不用各自再搭一套。
 	env.reqLog = reqlog.New(reqlog.Config{RingSize: 64})
-	env.handler = NewHandler(Config{
+	cfg := Config{
 		Pool: p, Upstream: up, MaxRotate: 3, DefaultModel: "raccoon-8c4485",
 		Aliases:        map[string]string{"gpt-4o": "raccoon-chat-ml-5-5"},
 		Live:           livecfg.New(livecfg.Snapshot{}),
@@ -205,7 +211,11 @@ func setupEnv(t *testing.T, fakeHandler http.HandlerFunc, uids ...string) *testE
 		Version:        "test",
 		MaxBodyBytes:   4 << 20,
 		RequestLog:     env.reqLog,
-	})
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	env.handler = NewHandler(cfg)
 	env.gateway = httptest.NewServer(env.handler)
 	t.Cleanup(env.gateway.Close)
 	return env

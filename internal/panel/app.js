@@ -297,6 +297,13 @@
     const data = await api("/panel/api/usage");
     if (!data) return;
     state.usage = data;
+    // 每日积分单独一个端点：它是按（日期 × 账号）展开的明细，塞进 /usage
+    // 会让那个接口在账号多、天数长时变得很大，而用量页之外没人需要它。
+    try {
+      state.daily = await api("/panel/api/accounts/daily?days=14");
+    } catch (e) {
+      state.daily = null;
+    }
     renderUsage();
   }
 
@@ -379,6 +386,9 @@
 
   function accSortList(list, sort) {
     const arr = list.slice();
+    // custom = 用户自己排的顺序，服务端已按它下发，前端原样保留（别再做任何排序，
+    // 否则「我刚上移的号又跳回去」）。
+    if (sort === "custom") return arr;
     if (sort === "default" || !sort) {
       // 稳定排序靠「只比 rank」+ slice 保持原序（现代 V8 的 sort 本身稳定，
       // 但显式依赖它比依赖实现细节更安全）。
@@ -393,6 +403,8 @@
     if (sort === "name") {
       return arr.sort((a, b) => String(a.nickname || a.uid).localeCompare(String(b.nickname || b.uid), "zh-CN"));
     }
+    if (sort === "today_desc") return arr.sort(byNum((x) => x.today_requests));
+    if (sort === "net_desc") return arr.sort(byNum((x) => x.today_net));
     return arr;
   }
 
@@ -460,7 +472,36 @@
       a.in_flight || 0, a.total || 0, a.success || 0, a.avg_latency_ms || 0,
       agoBucket, a.has_refresh ? 1 : 0, a.disabled ? 1 : 0, a.paused ? 1 : 0,
       a.device_bound || "",
+      // 今日调用 / 权重三件套：少了它们，勾了「今日调用」排序或调了权重之后
+      // 数据变了但行不重绘（签名是行内容的唯一判据）。
+      a.today_requests || 0, a.weight_manual || 1, a.credit_mult || 1, a.weight || 0,
+      a.today_credits || 0, a.today_net || 0,
+      // 有效期按天进签名：分钟级不起作用，但跨天时「剩 3 天」必须自己变。
+      Math.floor((a.expires_at || 0) / 86400000),
+      // 排序模式也在签名里：自定义顺序下每行多两个 ↑↓ 按钮，
+      // 不进签名就会「切了自定义顺序，按钮不出现」。
+      state.accView.sort === "custom" ? 1 : 0,
     ].join("\u0001");
+  }
+
+  // 凭证有效期：`expires_at` 是 access_token 的到期时刻（unix 毫秒，0 = 未知）。
+  // 以前面板完全不显示它，「这个号还能撑多久」只能翻 auths/ 里的 json 猜——
+  // 而裸 token / 客户端目录导入的号只有一个月的票，到期当天直接开始 401。
+  const pad2 = (n) => (n < 10 ? "0" + n : "" + n);
+
+  function fmtExpiry(ms) {
+    if (!ms) {
+      return { text: "未知", cls: "muted", tip: "凭证里没有 expires_at（裸 token / 客户端目录导入常见）；到期前重新登录或导入一次即可" };
+    }
+    const d = new Date(ms);
+    const date = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    // 按「还剩几天」定色调：过期当天就该看见红，剩 3 天内黄。
+    // 用 Math.ceil 而不是 round：还剩 20 小时显示「1 天」比显示「0 天」更贴近直觉。
+    const days = Math.ceil((ms - Date.now()) / 86400000);
+    const tip = `到期 ${date} ${pad2(d.getHours())}:${pad2(d.getMinutes())}（还剩 ${days} 天）`;
+    if (days <= 0) return { text: `${date} 已过期`, cls: "bad", tip: "access_token 已过期：上游会直接拒绝，重新登录或导入一次恢复" };
+    if (days <= 3) return { text: `${date} · ${days}天`, cls: "warn", tip };
+    return { text: `${date} · ${days}天`, cls: "", tip };
   }
 
   function accRowHtml(a, maxCred) {
@@ -481,20 +522,41 @@
     const pct = Math.min(100, Math.round(((a.credits || 0) / maxCred) * 100));
     const pctCls = pct < 15 ? "bad" : pct < 40 ? "warn" : "";
     const actions = [];
+    // 调度开关做成图标开关（role=switch）：参考项目就是这个形态。
+    // 文字按钮「禁用/启用」两个状态各占一格，扫视时几乎看不出当前到底是开还是关；
+    // 开关的把手位置本身就在表达状态。关掉只影响选号，账号与凭证都保留。
+    const schedOn = !a.disabled;
+    actions.push(`<button class="switch${schedOn ? " on" : ""}" data-act="toggle-sched" data-uid="${esc(a.uid)}" ` +
+      `role="switch" aria-checked="${schedOn}" title="${schedOn ? "调度开启中（点一下关掉：账号保留，不再参与选号）" : "调度已关闭（点一下恢复参与选号）"}">` +
+      `<i></i></button>`);
     actions.push(`<button class="btn mini" data-act="checkin" data-uid="${esc(a.uid)}">签到</button>`);
     actions.push(`<button class="btn mini" data-act="balance" data-uid="${esc(a.uid)}">余额</button>`);
-    if (a.disabled) {
-      actions.push(`<button class="btn mini" data-act="enable" data-uid="${esc(a.uid)}">启用</button>`);
-    } else if (a.paused) {
+    // 测连通：真发一次最小对话走网关同一条上游路径。列表状态来自本地历史，
+    // 一个刚导入、从没发过请求的号即使已被吊销也显示正常；user_info 又测不出
+    // 「对话域被限流」，只有真的发一次 chat 才能回答「这个模型现在能不能用」。
+    const testModel = (state.overview && state.overview.default_model) || "";
+    actions.push(`<button class="btn mini" data-act="test" data-uid="${esc(a.uid)}" title="用一次真实对话测模型能否正常调用（默认模型 ${esc(testModel || "未配置")}，会弹窗让你指定模型）">测连通</button>`);
+    if (!a.disabled && a.paused) {
       actions.push(`<button class="btn mini" data-act="resume" data-uid="${esc(a.uid)}">恢复</button>`);
-    } else {
+    } else if (!a.disabled) {
       if (a.cooldown_until > now || a.breaker_until > now) {
         actions.push(`<button class="btn mini" data-act="revive" data-uid="${esc(a.uid)}">解冻</button>`);
       }
       actions.push(`<button class="btn mini" data-act="pause" data-uid="${esc(a.uid)}">暂停</button>`);
-      actions.push(`<button class="btn mini" data-act="disable" data-uid="${esc(a.uid)}">禁用</button>`);
     }
     actions.push(`<button class="btn mini danger" data-act="remove" data-uid="${esc(a.uid)}">移除</button>`);
+    // 权重：手写倍数 × 积分倍率 = 最终权重。展示乘号是因为用户会调手写值，
+    // 只显示乘积会看不出「我设的 3 怎么变成 1.5 了」。
+    const wm = a.weight_manual || 1;
+    const cm = a.credit_mult || 1;
+    const weightTip = `手写权重 ${wm} × 积分倍率 ${cm} = 最终 ${(a.weight || 0).toFixed(2)}`;
+    const weightCell = `<div class="n" title="${esc(weightTip)}">${wm}×${cm}</div>
+      <button class="btn mini" data-act="weight" data-uid="${esc(a.uid)}" data-weight="${wm}">改权重</button>`;
+    // 自定义顺序下才给上移/下移：默认排序里「上移」没有意义（位置由排序决定）。
+    if (state.accView.sort === "custom") {
+      actions.unshift(`<button class="btn mini" data-act="ord-up" data-uid="${esc(a.uid)}" title="上移一位">↑</button>`);
+      actions.push(`<button class="btn mini" data-act="ord-down" data-uid="${esc(a.uid)}" title="下移一位">↓</button>`);
+    }
     // data-label 是手机端「卡片化」用的：≤760px 时表头隐藏、每个 td 前面
     // 用 ::before 打出字段名，否则一屏数字看不出哪列是哪列。
     return `<tr data-uid="${esc(a.uid)}">
@@ -513,6 +575,14 @@
       </td>
       <td class="num" data-label="在途">${a.in_flight || 0}</td>
       <td class="num" data-label="请求">${fmtNum(total)}<span class="muted"> · ${fmtAgo(a.last_used)}</span></td>
+      <td class="num" data-label="今日" title="${esc(`今日 ${fmtNum(a.today_requests)} 次 · 消耗 ${fmtNum(a.today_credits)} · 入账 ${fmtNum((a.today_credits || 0) + (a.today_net || 0))} · 净增 ${fmtNum(a.today_net)}`)}">
+        ${fmtNum(a.today_requests)}
+        <div class="uid ${a.today_net < 0 ? "bad" : a.today_net > 0 ? "ok" : ""}">${a.today_net > 0 ? "+" : ""}${fmtNum(a.today_net)}</div>
+      </td>
+      <td class="num" data-label="权重">${weightCell}</td>
+      ${(() => { const ex = fmtExpiry(a.expires_at || 0);
+        return `<td class="num" data-label="有效期" title="${esc(ex.tip)}"><span class="${ex.cls}">${esc(ex.text)}</span></td>`;
+      })()}
       <td class="num" data-label="成功率">${rate}</td>
       <td class="num" data-label="延迟">${fmtDur(a.avg_latency_ms)}</td>
       <td class="acts" data-label="操作"><div class="rowacts">${actions.join("")}</div></td>
@@ -612,7 +682,7 @@
 
     if (!list.length) {
       accRows.clear();
-      tbody.innerHTML = `<tr><td colspan="9"><div class="empty">
+      tbody.innerHTML = `<tr><td colspan="12"><div class="empty">
         <div class="big">账号池是空的</div>
         点右上角「添加账号」导入凭证，或用「客户端目录」「手机号」登录。</div></td></tr>`;
       renderAccChips(list);
@@ -642,7 +712,7 @@
     if (!rows.length) {
       accRows.clear();
       // 两种空态要分开：「池子空」和「筛选没命中」的下一步动作完全不同。
-      tbody.innerHTML = `<tr><td colspan="9"><div class="empty">
+      tbody.innerHTML = `<tr><td colspan="12"><div class="empty">
         <div class="big">没有匹配的账号</div>
         当前筛选下 ${list.length} 个号里没有命中的。
         <button class="btn mini" id="accClearFilter" type="button">清除筛选</button></div></td></tr>`;
@@ -1012,9 +1082,24 @@
         { path: "upstream.origin", label: "站点 Origin", restart: true, hint: "空 = 官方" },
         { path: "upstream.proxy.enabled", label: "按账号走代理", type: "bool", hint: "每个账号固定一个出口，避免同 IP 批量查积分被风控" },
         { path: "upstream.proxy.template", label: "代理模板", wide: true, hint: "socks5h://user-{account}:pass@host:port；{account} 换成 uid" },
-        { path: "upstream.proxy.scope", label: "代理作用域", hint: "points = 只积分域走代理（推荐）；all = 全部走" },
+        { path: "upstream.proxy.scope", label: "代理作用域", type: "select", options: [["points", "points（仅积分域，默认）"], ["account", "account（账号级全量，登录除外）"], ["all", "all（含登录域）"]], hint: "points = 只积分域走代理（推荐）；account = 账号级全量、登录直连；all = 全部走，代价是登录身份变成代理出口 IP" },
         { path: "upstream.proxy.egress_ttl_minutes", label: "出口 IP 缓存（分钟）", type: "number" },
         { path: "upstream.proxy.egress_check_url", label: "出口探测地址", hint: "空 = 内置兜底列表" },
+        // 出站请求形状：五个纯热更新键（改完下一个请求就生效，不提示重启）。
+        // 两个头名是**三态**：null = 未配置（用默认名）/ "" = 这个头一个字节都不发 /
+        // 其他 = 换头名。defaultHeader 决定 fieldHTML 怎么把 null 渲染成「生效中的
+        // 默认名」，以及提交时怎么折回 null。
+        { path: "upstream.session_header", label: "会话 id 头名", defaultHeader: "X-Session-Id", hint: "三态：保持默认值 = 未配置（发 X-Session-Id）；清空 = 完全不发这个头；填别的名字 = 换头名" },
+        { path: "upstream.request_header", label: "请求 id 头名", defaultHeader: "X-Request-Id", hint: "三态同上，默认 X-Request-Id；清空 = 不发" },
+        { path: "upstream.request_gzip", label: "压缩请求体（gzip）", type: "bool", hint: "默认关：压缩本身是多出来的「非官方客户端」特征；短请求压了也不省" },
+        { path: "upstream.request_gzip_min_bytes", label: "gzip 阈值（字节）", type: "number", hint: "请求体小于该值不压缩；默认 1024，<=0 自动归一为 1024" },
+        { path: "upstream.reasoning_fallback", label: "正文空时的思考兜底", type: "select", options: [["promote", "promote（思考原文当正文发，默认）"], ["error", "error（直接报错给客户端）"]], hint: "上游偶尔只回思考不回正文；promote 让客户端至少拿到内容，error 让问题显式暴露" },
+        // 官方出站形状（Tier A）：对话路径按官方 box-agent 的传输层特征发出。
+        // 三个纯热更新键，改完下一个请求就生效——灰度因此不需要重启。
+        { path: "upstream.official_shape", label: "官方出站形状", type: "select", options: [["off", "off（默认，原样发出）"], ["http", "http（对齐官方 26 项头）"], ["full", "full（+ 自写 h1，字节序同官方）"]], hint: "http = 对话路径按官方头集合与值发出；full = 再加自写 HTTP/1.1 传输层，头的大小写与顺序也逐字节对齐；某账号命中 200109 会自动降一级、30 分钟后复位" },
+        { path: "upstream.shape_capture", label: "记录出站形状", type: "bool", hint: "把网关实际发出的对话请求头按官方抓包同结构落盘，供 diff_requests.py 比对" },
+        { path: "upstream.shape_capture_file", label: "形状落盘路径", wide: true, hint: "默认 ./data/wire/gateway/chat.jsonl" },
+        { path: "upstream.shape_capture_body", label: "连正文一起落盘", type: "bool", hint: "默认关：请求正文属用户内容，只有显式取证才开" },
       ],
     },
     {
@@ -1146,6 +1231,14 @@
       const rows = Object.entries(value || {}).map(([k, v]) => k + "=" + v).join("\n");
       return `<div class="cfg-row${wide}">${label}<textarea id="${id}" data-path="${f.path}" data-type="map" spellcheck="false">${esc(rows)}</textarea>${hint}</div>`;
     }
+    // 三态头名（*string）：配置里的 null = 「未配置 → 用默认头名」。
+    // 直接渲染成空输入框会让运维以为这个头被关掉了，所以渲染出生效中的默认名，
+    // 并用 data-wasnil 记住「原本是 null」；提交时由 collectConfigForm 折回 null。
+    if (typeof f.defaultHeader === "string") {
+      const wasNil = value == null;
+      const shown = wasNil ? f.defaultHeader : String(value);
+      return `<div class="cfg-row${wide}">${label}<input type="text" id="${id}" data-path="${f.path}" data-type="text" data-wasnil="${wasNil ? "1" : "0"}" value="${esc(shown)}">${hint}</div>`;
+    }
     return `<div class="cfg-row${wide}">${label}<input type="${f.type === "password" ? "password" : "text"}" id="${id}" data-path="${f.path}" data-type="text" value="${value == null ? "" : esc(String(value))}">${hint}</div>`;
   }
 
@@ -1182,6 +1275,17 @@
           const i = line.indexOf("=");
           if (i > 0) v[line.slice(0, i).trim()] = line.slice(i + 1).trim();
         });
+      } else if (CONFIG_FIELDS[path] && typeof CONFIG_FIELDS[path].defaultHeader === "string") {
+        // 三态回写：值 == 默认名 ⇒ 提交 null（未配置）；清空 ⇒ 提交 ""（这个头不发）；
+        // 其他 ⇒ 提交原值（换头名）。"" 与 null 在服务端是两种语义（关掉 vs 未配置），
+        // 合并任意一边都会让「关停」或「回默认」永久失效。
+        //
+        // 判据只看「值是否等于默认名」，不看 data-wasnil：显式存成默认名的旧配置
+        // 与未配置在语义上等价（发的就是同一个头），只认 wasnil 会让它们永久
+        // 停在「显式」状态，默认名将来一改就跟着漂；data-wasnil 只留给渲染提示用。
+        const def = CONFIG_FIELDS[path].defaultHeader;
+        const t = el.value.trim();
+        v = t === "" ? "" : t === def ? null : el.value;
       } else v = el.value;
       // omitIfEmpty：留空时**不下发**这个键，让服务端 merge 后保留原有值/默认值。
       // 否则空数组会把「默认别名表」硬覆盖成 []，等于静默关掉功能。
@@ -1329,6 +1433,58 @@
       <td class="num">${fmtNum(x.prompt_tokens)}</td>
       <td class="num">${fmtNum(x.completion_tokens)}</td>
     </tr>`).join("") : `<tr><td colspan="5" class="muted" style="padding:18px;text-align:center">暂无数据</td></tr>`;
+
+    // 每日积分：按日期倒序、日期内按账号名。净增为正（绿）说明这个号在「赚钱」，
+    // 为负说明在净消耗——权重倍率就是按这个值分档的。
+    const daily = ((state.daily && state.daily.daily) || []).slice().reverse();
+    $("#usage-credits tbody").innerHTML = daily.length ? daily.map((x) => {
+      // 后端只给 income / credits（净增 = 入账 - 消耗）；不在 JSON 里塞一个
+      // 冗余的 net 字段，口径只有一处算法。
+      const net = (x.income || 0) - (x.credits || 0);
+      const cls = net > 0 ? "ok" : net < 0 ? "bad" : "";
+      return `<tr>
+        <td class="mono">${esc(x.date)}</td>
+        <td>${esc(x.account || x.uid)}</td>
+        <td class="num">${fmtNum(x.requests)}</td>
+        <td class="num">${fmtNum(x.credits)}</td>
+        <td class="num">${fmtNum(x.income)}</td>
+        <td class="num ${cls}">${net > 0 ? "+" : ""}${fmtNum(net)}</td>
+      </tr>`;
+    }).join("") : `<tr><td colspan="6" class="muted" style="padding:18px;text-align:center">暂无数据</td></tr>`;
+
+    // 权重计划（阈值可调）：展示当前档位与阈值，改阈值走 PUT。
+    const w = (state.daily && state.daily.weights) || null;
+    const box = $("#usage-weight-plan");
+    if (box) {
+      if (!w) {
+        box.innerHTML = "";
+      } else {
+        const p = w.plan || {};
+        const tier = w.tier || {};
+        box.innerHTML = `
+          <div class="kv"><span class="k">积分权重</span><span class="v">${p.enabled ? "已启用" : "已关闭"}</span></div>
+          <div class="kv"><span class="k">净增阈值</span><span class="v">${fmtNum(p.plus_from)}</span></div>
+          <div class="kv"><span class="k">≥ 阈值</span><span class="v">×${fmtNum(tier.plus)}</span></div>
+          <div class="kv"><span class="k">&lt; 阈值</span><span class="v">×${fmtNum(tier.minus)}</span></div>
+          <div class="kv"><span class="k">操作</span><span class="v"><button class="btn mini" id="btn-weight-plan" type="button">改阈值</button></span></div>`;
+        const btn = $("#btn-weight-plan");
+        if (btn) {
+          btn.addEventListener("click", async () => {
+            const raw = prompt("净增积分阈值（净增 ≥ 它按 ×2 加权，低于按 ×0.5）", String(p.plus_from));
+            if (raw === null) return;
+            const v = Number(raw);
+            if (!isFinite(v) || v < 0) return toast("阈值必须是非负数字", "bad");
+            try {
+              await api("/panel/api/accounts/weight-plan", { method: "PUT", body: { plus_from: v } });
+              toast("阈值已更新", "ok");
+              await loadUsage();
+            } catch (e) {
+              if (e.message !== "unauthorized") toast(e.message, "bad");
+            }
+          });
+        }
+      }
+    }
   }
 
   // ---------------------------------------------------------------------
@@ -1502,9 +1658,66 @@
         // 全用绿色会显得「签到成功」；全用红色又会让人来查网关。
         const kind = r.status === "failed" ? "bad" : (r.status === "ok" || r.status === "already") ? "ok" : "warn";
         toast(`签到：${r.status} — ${r.message}`, kind);
+      } else if (act === "weight") {
+        // 手写权重：1 = 不干预（默认）；范围见后端 MinManualWeight/MaxManualWeight。
+        // prompt 而不是自建弹窗：这是一次性输入一个数字，多一个 modal 就多一份
+        // 焦点管理 / Esc 关闭 / 移动端兼容的维护成本。
+        const cur = Number(btn.dataset.weight || 1);
+        const raw = prompt(`手写权重（0.1 - 10，1 = 不干预）：\n账号 ${uid}`, String(cur));
+        if (raw === null) return;
+        const w = Number(raw);
+        if (!isFinite(w) || w <= 0) {
+          toast("权重必须是大于 0 的数字", "bad");
+          return;
+        }
+        const r = await api(`/panel/api/accounts/${encodeURIComponent(uid)}/weight`, {
+          method: "POST", body: { weight: w },
+        });
+        toast(`权重已设为 ${r.weight}（最终权重见「权重」列）`, "ok");
+      } else if (act === "ord-up" || act === "ord-down") {
+        await api("/panel/api/accounts/order/move", {
+          method: "POST", body: { uid, delta: act === "ord-up" ? -1 : 1 },
+        });
+        // 上移/下移只在自定义顺序下出现；切过去是为了让用户立刻看到效果。
+        setAccFilter({ sort: "custom" });
+      } else if (act === "toggle-sched") {
+        // 开关当前状态就是 aria-checked：开着 → 点它是「关掉调度」。
+        const on = btn.getAttribute("aria-checked") === "true";
+        await api(`/panel/api/accounts/${encodeURIComponent(uid)}/${on ? "disable" : "enable"}`, { method: "POST" });
+        toast(on ? "已关闭调度（账号保留，不再参与选号）" : "已开启调度", "ok");
       } else if (act === "balance") {
         const r = await api(`/panel/api/accounts/${encodeURIComponent(uid)}/balance`, { method: "POST" });
         toast(`余额 ${fmtNum(r.remain)} 分（每日 ${fmtNum(r.daily)} / 奖励 ${fmtNum(r.reward)}）`, "ok");
+      } else if (act === "test") {
+        // 让用户指定模型：同一个号可能对某个模型可用、对另一个被限流；
+        // 留空就用面板默认模型，并记住上次输入（下次点开就是它）。
+        const def = (state.overview && state.overview.default_model) || "";
+        const last = localStorage.getItem("xhx-test-model") || "";
+        const verdict = prompt(`用哪个模型测连通？会真发一次对话（约 1-20 秒）。\n留空 = 默认模型${def ? " " + def : ""}`, last);
+        if (verdict === null) return; // 取消
+        const model = verdict.trim() || def;
+        if (verdict.trim()) localStorage.setItem("xhx-test-model", verdict.trim());
+        // 先报一声再探：一次对话平常几秒，思考型模型首字曾到 17 秒，中间没有
+        // 反馈的话用户会以为按钮没响应、反复点。
+        toast(`正在用 ${model || "(默认)"} 探测 ${uid} …`, "warn");
+        const r = await api(`/panel/api/accounts/${encodeURIComponent(uid)}/test`, {
+          method: "POST", body: JSON.stringify({ model }),
+        });
+        // 五档分别配色：ok 绿、dead 红、其余黄。把 unknown 也标红会让人去重新
+        // 登录一个只是没测准的号。
+        const kind = r.state === "ok" ? "ok" : r.state === "dead" ? "bad" : "warn";
+        const label = {
+          ok: "模型调用正常", dead: "凭证失效（需重新登录）", limited: "账号被限流或封禁",
+          rejected: "上游拒绝该请求（模型名或参数不对）", unknown: "没测准",
+        }[r.state] || r.state;
+        let extra = `${r.latency_ms}ms`;
+        if (r.state === "ok") {
+          extra += ` · 首帧 ${r.first_token_ms || 0}ms · ${r.model || model}`;
+          if (r.reply) extra += ` · “${r.reply.replace(/\n/g, " ")}”`;
+        } else if (r.message) {
+          extra += " · " + r.message;
+        }
+        toast(`测连通：${label}（${extra}）`, kind);
       } else if (act === "remove") {
         await api(`/panel/api/accounts/${encodeURIComponent(uid)}/remove`, { method: "POST" });
         toast("已移除", "ok");
@@ -1682,7 +1895,7 @@
       }
       tbody.innerHTML = rows.map((row) => {
         if (!row.audit) {
-          return `<tr><td>${esc(row.nickname || row.uid)}</td><td colspan="9" class="hint bad">${esc(row.error || "读取失败")}</td></tr>`;
+          return `<tr><td>${esc(row.nickname || row.uid)}</td><td colspan="11" class="hint bad">${esc(row.error || "读取失败")}</td></tr>`;
         }
         const a = row.audit;
         const src = (key) => (a.sources || []).find((s) => s.key === key) || {};

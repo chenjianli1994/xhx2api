@@ -271,6 +271,11 @@ func (c *Client) postImage(ctx context.Context, a *auth.Auth, path string, body 
 	if token := a.JWT(); token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	// 生图也是上游请求，必须带每请求 id（F1「全部请求」）；会话头按 B4 不发——
+	// 即使调用方 ctx 上挂着会话键（同一轮对话里生图），也不共用对话的会话 id。
+	traceOpt := c.RequestOpts()
+	traceOpt.SessionHeader = ""
+	applyTraceHeaders(req, ctx, traceOpt)
 
 	resp, err := c.clientFor(ctx, kindImage, req.URL.String()).Do(req)
 	if err != nil {
@@ -289,11 +294,15 @@ func (c *Client) postImage(ctx context.Context, a *auth.Auth, path string, body 
 	}
 	reply := &ImageReply{Status: resp.StatusCode, Body: raw}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return reply, &Error{
+		err := &Error{
 			Kind:   Classify(resp.StatusCode, string(raw)),
 			Status: resp.StatusCode,
 			Msg:    fmt.Sprintf("小浣熊生图失败（HTTP %d）: %s", resp.StatusCode, truncate(imageErrorText(raw), 200)),
 		}
+		// 只填码、不改分类判据：Kind/Status 仍由 Classify 决定，码用于
+		// last_error 的 [200103] 归因而非判罚。
+		err.BizCode = imageBizCode(raw)
+		return reply, err
 	}
 	return reply, nil
 }
@@ -312,6 +321,54 @@ func imageErrorText(raw []byte) string {
 		return payload.Error.Message
 	}
 	return strings.TrimSpace(string(raw))
+}
+
+// imageBizCode 从生图错误体里取上游业务码（如 200103）；取不到返回 0。
+//
+// 生图错误体是 OpenAI 形状，业务码在 error.code 里且实测是字符串
+// （{"error":{"code":"200103","message":"..."}}）；顶层 code 也可能出现，
+// 两种写法都认。100-599 的纯数字忽略：那是上游把 HTTP 状态原样塞进 code 的
+// 回显，记成业务码只会让 last_error 多一个没有信息量的方括号。
+//
+// 不复用 businessCodeOf：那个只读顶层 code，而且不接受字符串码——生图的码
+// 恰好两种都不符合，直接用它等于永远拿 0。
+func imageBizCode(raw []byte) int {
+	var envelope struct {
+		Code  json.RawMessage `json:"code"`
+		Error struct {
+			Code json.RawMessage `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return 0
+	}
+	for _, rc := range []json.RawMessage{envelope.Error.Code, envelope.Code} {
+		code := imageNumericCode(rc)
+		if code == 0 || (code >= 100 && code <= 599) {
+			continue
+		}
+		return code
+	}
+	return 0
+}
+
+// imageNumericCode 把 "200103" 与 200103 两种写法解成 int，其它形状返回 0。
+func imageNumericCode(raw json.RawMessage) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		if n, convErr := strconv.Atoi(strings.TrimSpace(text)); convErr == nil {
+			return n
+		}
+		return 0
+	}
+	var num int
+	if err := json.Unmarshal(raw, &num); err == nil {
+		return num
+	}
+	return 0
 }
 
 // imageClient 返回生图专用客户端（懒建）。

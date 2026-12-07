@@ -424,27 +424,27 @@ func TestProxyClientReusesTransport(t *testing.T) {
 // 聊天也一起断。默认值的取舍必须偏向「不破坏已经正常的链路」。
 func TestProxyScopeDefaultsToPoints(t *testing.T) {
 	cfg := ProxyConfig{Enabled: true}
-	if !cfg.appliesTo("https://xiaohuanxiong.com/api/web/points/v1/balance") {
+	if !cfg.appliesTo("7001", "https://xiaohuanxiong.com/api/web/points/v1/balance") {
 		t.Fatal("积分余额应走代理")
 	}
-	if !cfg.appliesTo("https://xiaohuanxiong.com/api/web/points/v1/bills?paging.limit=100&type=income") {
+	if !cfg.appliesTo("7001", "https://xiaohuanxiong.com/api/web/points/v1/bills?paging.limit=100&type=income") {
 		t.Fatal("积分流水应走代理")
 	}
-	if !cfg.appliesTo("https://xiaohuanxiong.com/api/web/desktop/v1/login/points/grant") {
+	if !cfg.appliesTo("7001", "https://xiaohuanxiong.com/api/web/desktop/v1/login/points/grant") {
 		t.Fatal("领取积分应走代理")
 	}
-	if cfg.appliesTo("https://xiaohuanxiong.com/api/web/llm/v2/chat/completions") {
+	if cfg.appliesTo("7001", "https://xiaohuanxiong.com/api/web/llm/v2/chat/completions") {
 		t.Fatal("聊天不该走代理（默认作用域）")
 	}
-	if cfg.appliesTo("https://xiaohuanxiong.com/api/web/auth/v1/user_info") {
+	if cfg.appliesTo("7001", "https://xiaohuanxiong.com/api/web/auth/v1/user_info") {
 		t.Fatal("用户资料不该走代理（默认作用域）")
 	}
 
 	all := ProxyConfig{Enabled: true, Scope: ProxyScopeAll}
-	if !all.appliesTo("https://xiaohuanxiong.com/api/web/llm/v2/chat/completions") {
+	if !all.appliesTo("7001", "https://xiaohuanxiong.com/api/web/llm/v2/chat/completions") {
 		t.Fatal("all 作用域下聊天也应走代理")
 	}
-	if (ProxyConfig{Enabled: false, Scope: ProxyScopeAll}).appliesTo("https://x/api/web/points/v1/balance") {
+	if (ProxyConfig{Enabled: false, Scope: ProxyScopeAll}).appliesTo("7001", "https://x/api/web/points/v1/balance") {
 		t.Fatal("关闭时一律不走代理")
 	}
 }
@@ -558,10 +558,10 @@ func TestProxyScopeHotReload(t *testing.T) {
 	ctxURL := "https://xiaohuanxiong.com/api/web/llm/v2/chat/completions"
 	ptURL := "https://xiaohuanxiong.com/api/web/points/v1/balance"
 
-	if c.proxy.appliesTo(ctxURL) {
+	if c.proxy.appliesTo("9400", ctxURL) {
 		t.Fatal("初始 points 作用域下聊天不该走代理")
 	}
-	if !c.proxy.appliesTo(ptURL) {
+	if !c.proxy.appliesTo("9400", ptURL) {
 		t.Fatal("积分应当走代理")
 	}
 
@@ -571,10 +571,10 @@ func TestProxyScopeHotReload(t *testing.T) {
 		Template: "socks5h://u-{account}:pw@127.0.0.1:9",
 		Scope:    ProxyScopeAll,
 	})
-	if !c.proxy.appliesTo(ctxURL) {
+	if !c.proxy.appliesTo("9400", ctxURL) {
 		t.Fatal("切成 all 后聊天也应走代理（热更新没生效）")
 	}
-	if !c.proxy.appliesTo(ptURL) {
+	if !c.proxy.appliesTo("9400", ptURL) {
 		t.Fatal("all 下积分仍应走代理")
 	}
 
@@ -584,7 +584,7 @@ func TestProxyScopeHotReload(t *testing.T) {
 		Template: "socks5h://u-{account}:pw@127.0.0.1:9",
 		Scope:    ProxyScopePoints,
 	})
-	if c.proxy.appliesTo(ctxURL) {
+	if c.proxy.appliesTo("9400", ctxURL) {
 		t.Fatal("切回 points 后聊天不该再走代理")
 	}
 }

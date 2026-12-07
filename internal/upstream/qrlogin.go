@@ -85,6 +85,10 @@ func (q *QrLogin) setStatus(raw string) {
 // 而把未知状态当 success 会拿到空票据卡死，当 canceled 会无故刷新用户正在扫的码。
 // success 但缺 access_token 同样按未完成处理（上游偶发只回状态不回票）。
 func (q *QrLogin) Poll(ctx context.Context) (*auth.Auth, bool, error) {
+	// 轮询时还没有账号，ctx 上不带 uid：scope=all 下这条请求会落到
+	// proxyManager 里的 loginIdentity 固定出口，其余档位照旧直连。
+	// 归一必须留在 proxyManager 内部，别在这里往 ctx 塞 "login"——
+	// 那会让「account 档拒绝无账号请求」这条判断失效。
 	resp, err := q.client.doJSON(ctx, nil, http.MethodPost, q.client.authBase()+QrCodePath,
 		map[string]string{"qrcode_code": q.code}, q.client.clientIDHeaders())
 	if err != nil {

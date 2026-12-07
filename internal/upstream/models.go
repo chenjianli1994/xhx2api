@@ -48,12 +48,13 @@ type ModelInfo struct {
 // staticModels 是目录拉不到时的兜底（同名同 id，避免面板空表）。
 //
 // 只放一条：多放几条假模型会让客户端以为能用，点名后上游报「模型不存在」，
-// 排查成本比空表高得多。DefaultModel 是客户端实测接受的 id。
+// 排查成本比空表高得多。DefaultModel 是 1.2.7 客户端实测接受的 id。
+// Source 跟着 id 走（sn-* 属于 sn 线），不沿用旧默认模型的 raccoon 渠道标。
 func staticModels() []ModelInfo {
 	return []ModelInfo{{
 		ID: DefaultModel, Name: "Raccoon Chat", Realm: auth.RealmCN,
 		ContextWindow: 180_000, MaxOutput: 80_000, Reasoning: true,
-		Credits: "x1", Source: "raccoon", UpstreamKey: DefaultModel, Visible: true,
+		Credits: "x1", Source: "sn", UpstreamKey: DefaultModel, Visible: true,
 	}}
 }
 

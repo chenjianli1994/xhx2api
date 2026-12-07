@@ -63,6 +63,8 @@ type Config struct {
 	// PromptMode / PromptText 提示词策略。
 	PromptMode string
 	PromptText string
+	// PromptSanitize 出站指纹清洗（与 PromptMode 正交，默认开）。
+	PromptSanitize prompt.SanitizeOptions
 	// RefreshSkew token 提前刷新窗口。
 	RefreshSkew time.Duration
 	// Version 版本号（/status 展示）。
@@ -732,7 +734,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		clientModel = h.defaultModel()
 	}
 	// 提示词改写（passthrough 时零成本返回原 body）。
-	body, _ = prompt.Apply(body, prompt.Options{Mode: h.promptMode(), Text: h.promptText()})
+	body, _ = prompt.Apply(body, prompt.Options{Mode: h.promptMode(), Text: h.promptText(), Sanitize: h.promptSanitize()})
 	body, err = rewriteModel(body, model)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "rewrite model: "+err.Error())
@@ -755,6 +757,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if sessionKey == "" && prefix != "" && h.cfg.StickyByPrefix {
 		sessionKey = prefix
 	}
+	// 会话 id 头用的键和路由用的键是两回事：路由只在 StickyByPrefix 打开时
+	// 退回前缀指纹，头却必须在两种情况下都稳定——关掉粘性只是「不按前缀选号」，
+	// 上游看到的仍是同一段对话，头跟着变成「每次新会话」反而更像共享账号。
+	traceKey := sessionKey
+	if traceKey == "" {
+		traceKey = prefix
+	}
+	// 头值由 upstream 用 (账号, 会话键) 派生；空键等价不发头，不做降级派生。
+	traceCtx := upstream.WithSessionID(r.Context(), traceKey)
 
 	var lastErr error
 	// escalated 表示已经为「思考吃光额度」加过一次额度，避免反复重试。
@@ -768,6 +779,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 上游系统性截断时，3 次重试就是 3 倍成本换同一个失败。
 	truncatedRetried := false
 	excluded := map[string]bool{}
+	// gzipActive 表示「这一轮实际发出的 body 会不会被压缩」。口径是每轮按当前
+	// body 重算，而不是开场算一次：clampMaxTokens / raiseMaxTokens 都会改写 body，
+	// 长度跨过 GzipMinBytes 阈值时压缩与否就变了，用旧值会去压一个本来没压的请求
+	// （或反过来，把一个真压过的请求当成没压过、白丢一次去压重发机会）。
+	var gzipActive bool
+	// gzipRetried 表示本次客户端请求已经为压缩触发风控去压重发过一次。
+	// 只给一次：上游真在限流时，去压重发同样会被限，多试只是多烧一次额度。
+	gzipRetried := false
+	// reqID 让每条对话日志都能和请求归档（X-Request-Id）与上游形状落盘的
+	// trace_id 对上号。不自己生成：请求账本关掉时留空串，比编一个假 id 好查。
+	reqID := ""
+	if tr != nil {
+		reqID = tr.id
+	}
+	if reqID != "" {
+		// 落盘的 trace_id 与日志里的 req= 必须是同一个值：形状自检文件要能按一次
+		// 请求和 handler 日志对上号，否则「哪条请求被判 200109」只能靠时间猜。
+		traceCtx = upstream.WithTraceID(traceCtx, reqID)
+	}
 	for attempt := 0; attempt < h.cfg.MaxRotate; attempt++ {
 		if tr != nil {
 			tr.attempts = attempt + 1
@@ -788,6 +818,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			lastErr = pool.ErrNoAccount
 			break
 		}
+		// 形状档位只能在账号就绪之后算：EffectiveShape 的入参是 uid，而账号是
+		// pickForRequest 才选出来的。gzipActive 依赖 shape，一起后移到这里——
+		// 从进入本轮循环到选号之间没有任何改写 body 的步骤（clampMaxTokens /
+		// raiseMaxTokens 全在重试分支里），所以「每轮按当前 body 重算」的口径不变。
+		//
+		// 声称官方形状（http/full）就绝不发 Content-Encoding: gzip：官方客户端从不
+		// 压请求体，压着发等于自带「非官方」特征，与整档对齐的目标自相矛盾。
+		shape := h.cfg.Upstream.EffectiveShape(a.UID)
+		if !shape.Valid() {
+			// 零值档位（客户端还没被 SetRequestOptions 配置过）按 off 处理：合法档位
+			// 只有 off/http/full，让 "" 走进 shape != ShapeOff 分支就等于凭空关掉
+			// 压缩，还会在日志里打出一个不存在的档位。
+			shape = upstream.ShapeOff
+		}
+		gzipActive = shape == upstream.ShapeOff && h.cfg.Upstream.WouldGzip(body, false)
 		if tr != nil {
 			tr.uid = a.UID
 			tr.account = a.Snapshot().Nickname
@@ -799,16 +844,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// callStart 只量「本次调上游」：选号排队与 token 续期不算——否则 TTFB
 		// 会把排队读成「上游慢」，短请求尤其失真。
 		callStart := time.Now()
-		stream, status, rawErr, cerr := h.cfg.Upstream.ChatStream(r.Context(), a, body, req.TurnTitle)
+		stream, status, rawErr, cerr := h.cfg.Upstream.ChatStreamMeta(traceCtx, a, body,
+			upstream.ChatMeta{TurnTitle: req.TurnTitle, DisableGzip: gzipRetried || shape != upstream.ShapeOff})
 		latency := time.Since(callStart)
 		if cerr != nil {
 			kind := classifyErr(cerr, status, string(rawErr))
-			msg := cerr.Error()
+			rawMsg := cerr.Error()
+			// 明细统一带业务码前缀：账号 last_error 只留前 200 字符，码落在
+			// 尾巴上会被截掉，等于没记（判罚策略要靠它复查）。
+			msg := describeErr(cerr)
 			// 输出额度超出上游区间：报错里给了 [lo, hi]，收进区间再重试。
 			// 只收不发明额度，同号重试、不吃惩罚——这是客户端填大了或填了
 			// 负数（当「不限」用），不是账号有问题。
 			if kind == "client" && !clamped {
-				if lo, hi := maxTokensRangeFromError(msg); hi > 0 {
+				if lo, hi := maxTokensRangeFromError(rawMsg); hi > 0 {
 					if fixed, changed := clampMaxTokens(body, lo, hi); changed {
 						clamped = true
 						body = fixed
@@ -816,7 +865,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						if tr != nil {
 							tr.rotations++
 						}
-						log.Printf("INFO: [chat] uid=%s model=%s max_tokens 超出 [%d,%d]，收进区间重试", a.UID, model, lo, hi)
+						log.Printf("INFO: [chat] uid=%s model=%s req=%s shape=%s max_tokens 超出 [%d,%d]，收进区间重试", a.UID, model, reqID, shape, lo, hi)
 						continue
 					}
 				}
@@ -837,6 +886,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			}
+			// 压缩过就先去压重发一次：上游的「检测到异常调用」按字段形状判定，
+			// gzip 体是它的强特征之一；等 2 秒没用（等再久形状还是那样），只能换形状再试。
+			// 选号口径写明白：这里**不**把 a.UID 塞进 excluded，也不钉住同号——
+			// 「去压」是换形状重试，不是换号；池按自身策略选谁就选谁。真要做到
+			// 「同一个号去压」，得选号支持指定账号（pickForRequest 没这个参数），
+			// 故意不在这里另造一套。
+			if kind == "soft_rate" && gzipActive && !gzipRetried {
+				gzipRetried = true
+				lease.ReleaseSuccess(latency)
+				lastErr = cerr
+				if tr != nil {
+					tr.rotations++
+				}
+				log.Printf("INFO: [chat] uid=%s model=%s req=%s shape=%s biz=%d 429 且本轮压过 body，去掉 gzip 原地重发一次", a.UID, model, reqID, shape, upstream.CodeOf(cerr))
+				continue
+			}
 			// 首次 429 不罚号：上游的速率闸是秒级恢复的，罚号会把一次瞬时
 			// 过载放大成整池长时间冷却（见 chatRateRetryDelay 注释）。
 			// 连续第二次才按普通错误处理——那时换号 + 短冷却才是对的。
@@ -846,7 +911,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if tr != nil {
 					tr.rotations++
 				}
-				log.Printf("INFO: [chat] uid=%s model=%s 429 瞬时过载，%s 后原地重试", a.UID, model, chatRateRetryDelay)
+				log.Printf("INFO: [chat] uid=%s model=%s req=%s shape=%s biz=%d 429 瞬时过载，%s 后原地重试", a.UID, model, reqID, shape, upstream.CodeOf(cerr), chatRateRetryDelay)
 				select {
 				case <-time.After(chatRateRetryDelay):
 				case <-r.Context().Done():
@@ -862,7 +927,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if tr != nil {
 				tr.errKind, tr.errMsg = kind, msg
 			}
-			log.Printf("WARN: [chat] uid=%s model=%s attempt=%d kind=%s: %v", a.UID, model, attempt+1, kind, cerr)
+			log.Printf("WARN: [chat] uid=%s model=%s req=%s shape=%s attempt=%d kind=%s biz=%d: %v", a.UID, model, reqID, shape, attempt+1, kind, upstream.CodeOf(cerr), cerr)
 			if !shouldRotate(kind) {
 				break
 			}
@@ -889,13 +954,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		_ = stream.Close()
 		if aerr != nil {
 			kind := classifyErr(aerr, 0, aerr.Error())
-			lease.Release(&kind, aerr.Error(), time.Since(callStart))
+			msg := describeErr(aerr)
+			lease.Release(&kind, msg, time.Since(callStart))
 			lastErr = aerr
 			if tr != nil {
 				tr.errKind = kind
-				tr.errMsg = aerr.Error()
+				tr.errMsg = msg
 			}
-			log.Printf("WARN: [chat] uid=%s model=%s attempt=%d 聚合失败 kind=%s: %v", a.UID, model, attempt+1, kind, aerr)
+			log.Printf("WARN: [chat] uid=%s model=%s req=%s shape=%s attempt=%d 聚合失败 kind=%s biz=%d: %v", a.UID, model, reqID, shape, attempt+1, kind, upstream.CodeOf(aerr), aerr)
 			if kind == "server" || kind == "gateway" {
 				if errors.Is(aerr, upstream.ErrStreamInterrupted) {
 					if truncatedRetried {
@@ -911,18 +977,40 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			break
 		}
-		// 思考吃光额度：正文为空、finish=length。额度是上限不是花费，
-		// 所以自动加到 8192 重试一次——用户要的是答案，不是一句「预算不够」。
-		if upstream.ReasoningExhausted(obj) {
-			if !escalated {
+		// 正文为空但思考里有内容，两种来源都要兜：
+		//   - finish=length：思考把 max_tokens 吃光了。额度是上限不是花费，所以
+		//     自动加到 8192 重试一次——用户要的是答案，不是一句「预算不够」。
+		//   - finish=stop：上游把话全说在思考里就收了尾，加额度没用，直接兜底。
+		// 判据与流式侧共用 upstream.EmptyContentWithReasoning（不绑 finish_reason），
+		// 只在「要不要加额」这一步才问 ReasoningExhausted——它守的是 length 语义。
+		if upstream.EmptyContentWithReasoning(obj) {
+			if upstream.ReasoningExhausted(obj) && !escalated {
 				escalated = true
 				body = raiseMaxTokens(body, escalatedMaxTokens)
 				lease.ReleaseSuccess(time.Since(callStart))
 				if tr != nil {
 					tr.rotations++
 				}
-				log.Printf("INFO: [chat] uid=%s model=%s 思考耗尽额度，提升到 %d 重试", a.UID, model, escalatedMaxTokens)
+				log.Printf("INFO: [chat] uid=%s model=%s req=%s shape=%s 思考耗尽额度，提升到 %d 重试", a.UID, model, reqID, shape, escalatedMaxTokens)
 				continue
+			}
+			// 加额度重试仍空（或上游直接以 stop 收尾）：按装配的兜底策略走。
+			// promote 时把思考内容就地写进正文（用户要的是答案，思考过程也是
+			// 有效信息），error 时才报错。
+			if h.cfg.Upstream.PromoteReasoning() && upstream.PromoteReasoningMessage(obj) {
+				promptTokens, completionTokens, total := tokenCounts(obj["usage"])
+				lease.ReleaseSuccess(time.Since(callStart))
+				if tr != nil {
+					// 这次是 200 + 正文，属于**成功**：errKind 必须留空，否则归档与
+					// 面板按 errKind 判错，会把这个 200 算进错误率。观察信息只走日志
+					// （requestTrace 没有非错误的 note 字段，加字段要改 reqlog，超写集）。
+					tr.prompt, tr.completion, tr.total = promptTokens, completionTokens, total
+					tr.errKind, tr.errMsg = "", ""
+				}
+				log.Printf("INFO: [chat] uid=%s model=%s req=%s shape=%s 思考耗尽额度且加额重试仍空，promote 兜底回正文", a.UID, model, reqID, shape)
+				h.recordUsage(tr, model, false, promptTokens, completionTokens, total, time.Since(started))
+				writeJSON(w, http.StatusOK, obj)
+				return
 			}
 			promptTokens, completionTokens, total := tokenCounts(obj["usage"])
 			lease.ReleaseSuccess(time.Since(callStart))
@@ -932,7 +1020,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			h.recordUsage(tr, model, false, promptTokens, completionTokens, total, time.Since(started))
 			writeOpenAIError(w, http.StatusBadGateway, "reasoning_exhausted",
-				"模型把 max_tokens 全用于思考、正文为空（finish_reason=length）。"+
+				"模型把输出额度全用于思考、正文为空。"+
 					"提高 max_tokens 后重试，或换一个非思考型模型（raccoon-* 系列）")
 			return
 		}
@@ -953,7 +1041,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	kind := classifyErr(lastErr, 0, "")
 	if tr != nil {
 		tr.errKind = kind
-		tr.errMsg = lastErr.Error()
+		tr.errMsg = describeErr(lastErr)
 	}
 	status, code, msg := errorResponse(lastErr, kind, h.cfg.Pool.Counts())
 	writeOpenAIError(w, status, code, msg)
@@ -994,13 +1082,16 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, stream io.
 			tr.errMsg = se.Msg
 		}
 	}
-	usageMap, err := upstream.StreamWithError(obs, stream, onErr, clientModel)
+	// promote 由装配决定（upstream.reasoning_fallback）：promote 时「只有思考没有
+	// 正文」由 upstream 侧补发一帧正文收尾，这里不再补 reasoning_exhausted 错误帧。
+	usageMap, err := upstream.StreamWithErrorMode(obs, stream, onErr, clientModel, h.cfg.Upstream.PromoteReasoning())
 	if err != nil {
 		kind := classifyErr(err, 0, err.Error())
-		lease.Release(&kind, err.Error(), time.Since(started))
+		msg := describeErr(err)
+		lease.Release(&kind, msg, time.Since(started))
 		if tr != nil {
 			tr.errKind = kind
-			tr.errMsg = err.Error()
+			tr.errMsg = msg
 		}
 		// 还没写任何字节：可以给客户端一个明确的错误（已经写过就只能截流）。
 		if !obs.wrote {
@@ -1032,6 +1123,17 @@ func (h *Handler) recordUsage(tr *requestTrace, model string, stream bool,
 		ev.UID, ev.Account, ev.Protocol = tr.uid, tr.account, tr.protocol
 		ev.TTFBMS = tr.ttfbMS
 		ev.Attempts = tr.attempts
+	}
+	// 扣费估算是「事后记账」：上游不一定回计费字段，所以模型倍率来自目录
+	// （Credits 形如 x1 / x0.75 / x0），tokens 来自响应。倍率未知按 x1。
+	// 只用于面板展示「今天花了多少分」，不参与选号与限流。
+	if h.cfg.Upstream != nil {
+		mult := 1.0
+		if info, ok := h.cfg.Upstream.ResolveModel(model); ok {
+			mult = usage.MultiplierOf(info.Credits)
+		}
+		ev.Multiplier = mult
+		ev.Credits = usage.EstimateCredits(mult, total)
 	}
 	h.cfg.Usage.Record(ev)
 }
@@ -1073,6 +1175,20 @@ func asInt64Any(v any) (int64, bool) {
 	}
 	return 0, false
 }
+
+// describeErr 把上游原文和业务码合成一条「内部明细」。
+//
+// 码放前缀是必须的：账号 last_error 只留前 200 字符（pool.truncateText），
+// 码落在尾巴上会被截掉，等于没记。反过来，这条明细只进日志、面板请求明细
+// （requestTrace.errMsg）与账号 last_error——公开错误体永远只有 errorResponse
+// 里的固定文案，四键之外的业务码一概不出现在客户端可见处。
+func describeErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	return upstream.WithCode(err.Error(), upstream.CodeOf(err))
+}
+
 
 // classifyErr 把任意错误归一成 pool 能理解的类别。
 func classifyErr(err error, status int, body string) pool.ErrKind {
@@ -1133,7 +1249,6 @@ func shouldRotate(kind pool.ErrKind) bool {
 	return false
 }
 
-// errorResponse 把错误映射成面向客户端的 (status, code, message)。
 // errorResponse 把错误映射成面向客户端的 (status, code, message)。
 //
 // 🔴 公开 message 一律是固定文案：上游原文（可能带账号、内部域名、请求 ID、
@@ -1239,6 +1354,25 @@ func (h *Handler) promptText() string {
 		}
 	}
 	return h.cfg.PromptText
+}
+
+// promptSanitize 取当前清洗参数：热配置优先，其次启动值。
+//
+// 热配置里 Enabled 为 false 但启动值是 true 时不能简单回落——那会让
+// 「刚在面板里关掉清洗」变成「重启后自己又开了」。所以热快照恒携带完整口径，
+// 只有 Live 为空（单元测试/无面板场景）才用启动值。
+func (h *Handler) promptSanitize() prompt.SanitizeOptions {
+	if h.cfg.Live != nil {
+		snap := h.cfg.Live.Load()
+		if snap.PromptSanitizeSet {
+			return prompt.SanitizeOptions{
+				Enabled:       snap.PromptSanitize,
+				ExtraFeatures: snap.PromptSanitizeExtra,
+				ExtraRewrites: snap.PromptSanitizeRewrites,
+			}
+		}
+	}
+	return h.cfg.PromptSanitize
 }
 
 func (h *Handler) requestLogClientInfo() bool {

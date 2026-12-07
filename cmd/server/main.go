@@ -36,6 +36,7 @@ import (
 	"github.com/rsfree/xhx2api/internal/server"
 	"github.com/rsfree/xhx2api/internal/session"
 	"github.com/rsfree/xhx2api/internal/upstream"
+	"github.com/rsfree/xhx2api/internal/creditweight"
 	"github.com/rsfree/xhx2api/internal/usage"
 	"github.com/rsfree/xhx2api/internal/version"
 )
@@ -73,6 +74,21 @@ func main() {
 	up.SetTimeouts(cfg.upstreamShort, cfg.upstreamHeader, cfg.upstreamIdle)
 	up.SetIdentity(cfg.Upstream.UserAgent, cfg.Upstream.ClientVersion)
 	up.SetProxy(proxyConfigOf(cfg))
+	up.SetRequestOptions(requestOptionsOf(cfg))
+	// 形状自检落盘：纯观测旁路，Enabled 关时内部 noop，不影响对话链路。
+	up.SetShapeCapture(upstream.ShapeCapture{
+		Enabled: cfg.Upstream.ShapeCapture,
+		Path:    cfg.Upstream.ShapeCaptureFile,
+		Body:    cfg.Upstream.ShapeCaptureBody,
+	})
+	// 出站形状打一行日志：三态里「关掉头」和「改名」在线上排查时最容易被误判成
+	// 「网关自己发错了」，而它恰恰是上游忽然不认会话时的第一嫌疑。shape 决定
+	// 是否覆写成官方形状，capture 决定是否落盘自检——两者都是排查时的首要线索。
+	log.Printf("上游出站形状：session_header=%s request_header=%s gzip=%v(min_bytes=%d) reasoning_fallback=%s shape=%s capture=%v",
+		headerNameLog(cfg.Upstream.SessionHeader, upstream.DefaultSessionHeader),
+		headerNameLog(cfg.Upstream.RequestHeader, upstream.DefaultRequestHeader),
+		cfg.Upstream.RequestGzip, cfg.Upstream.RequestGzipMinBytes, cfg.Upstream.ReasoningFallback,
+		cfg.Upstream.OfficialShape, cfg.Upstream.ShapeCapture)
 	// 续期后必须落盘：新 refresh_token 只在内存里，重启后账号就掉线了。
 	up.SetPersistHook(func(a *auth.Auth) error {
 		if err := a.SaveAtomic(); err != nil {
@@ -182,12 +198,20 @@ func main() {
 		IncludeDisabled:       cfg.Schedule.IncludeDisabledInTasks,
 		NewAccountGraceDays:   cfg.Schedule.NewAccountGraceDays, Concurrency: cfg.Schedule.Concurrency,
 	})
+	// 余额上涨记成当日入账（面板「今日积分」用）。
+	sch.SetCreditHook(rec)
+
+	// 积分权重：把「今日净增积分」折成选号倍率，计划落盘在 usage.json 旁边。
+	dataDir := filepath.Dir(usagePath)
+	credit := creditweight.NewFeed(filepath.Join(dataDir, "credit-weight-plan.json"), rec)
+	p.SetCreditMultiplier(credit.Multiplier)
 
 	// 面板。
 	panelStarted := time.Now()
 	pn := panel.New(panel.Config{
 		Pool: p, Upstream: up, Scheduler: sch,
 		AuthDir: cfg.AuthDir, APIKey: cfg.APIKey, Live: live, Version: version.String(),
+		DataDir: dataDir, Credit: credit,
 		ConfigPath: *cfgPath,
 		LoadConfig: func() (any, error) {
 			cur, err := Load(*cfgPath)
@@ -252,6 +276,7 @@ func main() {
 		Usage: rec, RequestLog: requestLog, Panel: pn,
 		DefaultModel: cfg.DefaultModel, Aliases: cfg.Aliases,
 		PromptMode: prompt.Normalize(cfg.Prompt.Mode), PromptText: promptText,
+		PromptSanitize: cfg.PromptSanitizeOptions(),
 		Version:               version.String(),
 		MinOutputTokens:       cfg.Server.MinOutputTokens,
 		ExcludeUpstreamHidden: cfg.Models.IncludeUpstreamHidden != nil && !*cfg.Models.IncludeUpstreamHidden,
@@ -314,6 +339,10 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 		HiddenModels:     livecfg.NormalizeHiddenModels(c.Models.Hidden),
 		RecordClientInfo: c.Logging.RequestClientInfo,
 		PromptMode:       prompt.Normalize(c.Prompt.Mode), PromptText: text,
+		PromptSanitizeSet:      true,
+		PromptSanitize:         c.Prompt.Sanitize.IsEnabled(),
+		PromptSanitizeExtra:    c.PromptSanitizeOptions().ExtraFeatures,
+		PromptSanitizeRewrites: c.PromptSanitizeOptions().ExtraRewrites,
 		Aliases: c.Aliases, DefaultModel: c.DefaultModel,
 		ImageAliases: c.Images.Aliases,
 	})
@@ -337,6 +366,16 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 	})
 	up.SetIdentity(c.Upstream.UserAgent, c.Upstream.ClientVersion)
 	up.SetProxy(proxyConfigOf(c))
+	// Scope 变了必须重设代理（换身份会重登、换模板要重建拨号器），所以与
+	// SetProxy 同一处更新；出站形状五项全是纯热更新，改完下一个请求即生效。
+	up.SetRequestOptions(requestOptionsOf(c))
+	// 自检落盘也是热更新：Enabled 与 Path 都没变时内部直接 return，改路径会重建
+	// recorder。与 SetRequestOptions 放同一处，保证形状档位与落盘口径同步切换。
+	up.SetShapeCapture(upstream.ShapeCapture{
+		Enabled: c.Upstream.ShapeCapture,
+		Path:    c.Upstream.ShapeCaptureFile,
+		Body:    c.Upstream.ShapeCaptureBody,
+	})
 	// 调度参数也热更新：以前这里完全不碰 scheduler，面板上改签到时点/并发/
 	// 余额周期全部「保存成功但不生效」，要重启才看得出效果——用户以为配置坏了。
 	if sch != nil {
@@ -378,6 +417,43 @@ func proxyConfigOf(c *Config) upstream.ProxyConfig {
 		EgressCheckURL: p.EgressCheckURL,
 		EgressTTL:      time.Duration(p.EgressTTLMinutes) * time.Minute,
 		Scope:          p.Scope,
+	}
+}
+
+// requestOptionsOf 把配置映射成上游客户端的「出站请求形状」。
+//
+// 与 proxyConfigOf 同理：启动装配与热更新共用一份映射，避免两边漂移。
+func requestOptionsOf(c *Config) upstream.RequestOptions {
+	return upstream.RequestOptions{
+		SessionHeader:     headerNameOf(c.Upstream.SessionHeader, upstream.DefaultSessionHeader),
+		RequestHeader:     headerNameOf(c.Upstream.RequestHeader, upstream.DefaultRequestHeader),
+		Gzip:              c.Upstream.RequestGzip,
+		GzipMinBytes:      c.Upstream.RequestGzipMinBytes,
+		ReasoningFallback: c.Upstream.ReasoningFallback,
+		Shape:             upstream.ParseShape(c.Upstream.OfficialShape),
+	}
+}
+
+// headerNameOf 解头名的三态：nil → 默认名，"" → 空串（上游侧据此一个字节都不发）。
+//
+// 单独一个函数就是为了不让「空串 == 没配」的 or 习惯把 "" 救回默认值，
+// 那等于把运维的关停开关悄悄打开。
+func headerNameOf(configured *string, def string) string {
+	if configured == nil {
+		return def
+	}
+	return *configured
+}
+
+// headerNameLog 把三态渲染成日志能看懂的文本（nil=默认名，""=off）。
+func headerNameLog(configured *string, def string) string {
+	switch {
+	case configured == nil:
+		return def + "(default)"
+	case *configured == "":
+		return "off"
+	default:
+		return *configured
 	}
 }
 

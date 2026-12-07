@@ -485,10 +485,15 @@ func chatToAnthropicMessage(obj map[string]any, model string) map[string]any {
 	if message == nil {
 		message = map[string]any{}
 	}
-	if reasoning, _ := message["reasoning_content"].(string); reasoning != "" {
+	reasoning, _ := message["reasoning_content"].(string)
+	text, _ := message["content"].(string)
+	// promote 兜底会把思考原文原样写进 content，这时 thinking 与 text 一字不差。
+	// 只保留 text：同段文字吐两遍会污染客户端渲染，而 Anthropic SDK 又要求
+	// thinking 块带 signature（我们补不出来），重复块更容易被判成非法响应。
+	if strings.TrimSpace(reasoning) != "" && strings.TrimSpace(reasoning) != strings.TrimSpace(text) {
 		content = append(content, map[string]any{"type": "thinking", "thinking": reasoning})
 	}
-	if text, _ := message["content"].(string); text != "" {
+	if text != "" {
 		content = append(content, map[string]any{"type": "text", "text": text})
 	}
 	if calls, ok := message["tool_calls"].([]any); ok {
@@ -692,7 +697,15 @@ func (w *messagesWriter) ensureStreamer() *anthropicStream {
 func (w *messagesWriter) finish() {
 	if w.status >= 400 {
 		msg := extractErrorMessage(w.buf.Bytes())
-		writeAnthropicError(w.ResponseWriter, w.status, anthropicErrType(w.status), msg)
+		// 错误码比网关那个默认状态更准：网关对 OpenAI 客户端回 502 + 具体 code
+		// 是有意的（开源客户端看 code），但 Anthropic 客户端只看状态与 type，
+		// 502 会被当成上游故障无限重试，reasoning_exhausted 这类请求侧问题
+		// 必须落成 400/429 才能让它走「改参数 / 退避」的分支。
+		status := w.status
+		if mapped := anthropicStatusOfCode(extractErrorCode(w.buf.Bytes())); mapped != 0 {
+			status = mapped
+		}
+		writeAnthropicError(w.ResponseWriter, status, anthropicErrType(status), msg)
 		return
 	}
 	if w.stream {
@@ -713,18 +726,34 @@ func (w *messagesWriter) finish() {
 		msg, _ := errObj["message"].(string)
 		code, _ := errObj["code"].(string)
 		status := http.StatusBadGateway
-		switch code {
-		case "insufficient_quota", "rate_limit_exceeded":
-			status = http.StatusTooManyRequests
-		case "account_session_expired":
-			status = http.StatusUnauthorized
-		case "model_not_found", "model_hidden", "invalid_request":
-			status = http.StatusBadRequest
+		if mapped := anthropicStatusOfCode(code); mapped != 0 {
+			status = mapped
 		}
 		writeAnthropicError(w.ResponseWriter, status, anthropicErrType(status), msg)
 		return
 	}
 	writeJSON(w.ResponseWriter, http.StatusOK, chatToAnthropicMessage(obj, w.model))
+}
+
+// anthropicStatusOfCode 把网关公开错误体里的 code 映射成 Anthropic 侧的状态。
+//
+// 网关错误体只有四键，code 是唯一可判的字段；这里只补「客户端该怎么做」这一层
+// 语义，文案仍由调用方从网关的固定文案里取，不回显上游原文。
+// 返回 0 = 未知 code，调用方保留原状态（默认 502）。
+func anthropicStatusOfCode(code string) int {
+	switch code {
+	case "insufficient_quota", "rate_limit_exceeded":
+		return http.StatusTooManyRequests
+	case "account_session_expired":
+		return http.StatusUnauthorized
+	case "model_not_found", "model_hidden", "invalid_request":
+		return http.StatusBadRequest
+	case "reasoning_exhausted":
+		// 思考吃光额度是请求侧参数问题（max_tokens 太小），不是上游故障：
+		// 回 400 才能让客户端提示「提高 max_tokens」而不是无限重试。
+		return http.StatusBadRequest
+	}
+	return 0
 }
 
 // anthropicErrType 把 HTTP 状态映射成 Anthropic 错误类型。
@@ -772,6 +801,20 @@ func extractErrorMessage(body []byte) string {
 		return msg
 	}
 	return "上游请求失败"
+}
+
+// extractErrorCode 从公开错误体里取 code（四键之一，只有它可判）。
+func extractErrorCode(body []byte) string {
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return ""
+	}
+	errObj, ok := payload["error"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	code, _ := errObj["code"].(string)
+	return code
 }
 
 // lineAccumulator 按行切 SSE（与 upstream 的 lineBuffer 同构，但这是 server 侧

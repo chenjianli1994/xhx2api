@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/rsfree/xhx2api/internal/upstream"
 )
 
 // Config 是网关的全部配置。
@@ -52,10 +54,49 @@ type Config struct {
 		IdleTimeoutSeconds int `json:"idle_timeout_seconds"`
 		// UserAgent 出站 UA（空 = 内置）。
 		UserAgent string `json:"user_agent"`
-		// ClientVersion 出站 x-client-version（空 = 内置 v1.1.0，可跟官方升级）。
+		// ClientVersion 出站 x-client-version（空 = 内置 v1.2.7，可跟官方升级）。
 		ClientVersion string `json:"client_version"`
 		// CatalogCacheFile 模型目录持久化缓存（上游不可达时兜底）。
 		CatalogCacheFile string `json:"catalog_cache_file"`
+
+		// 以下九个是「出站请求形状」相关开关（形状档位 / 请求头三态 / gzip /
+		// 思考兜底 / 形状自检落盘），全部平铺在 upstream.* 一级。
+		//
+		// 为什么不写 upstream.request.*：configSchemaKeys 只按结构体 tag 反推两层
+		// （顶层 + 一级子键），二级嵌套会逃出 knownSubKeys 建模，ReplaceConfig 的
+		// 「保留面板不管的键」就随之失准。
+
+		// SessionHeader 是会话 id 头名（三态 *string）：
+		//
+		//	nil  = 未配置，发默认头名 X-Session-Id
+		//	""   = 运维**故意关掉**这个头，一个字节都不发
+		//	其他 = 换成这个头名
+		//
+		// 用指针不是为了「可选」，而是 "" 与 nil 必须可区分：写成 string 时
+		// applyDefaults 只看到 ""，分不清「没配」与「故意关」，关停会被默认值
+		// 救回来——上游风控的缓解手段就永久失效了。
+		SessionHeader *string `json:"session_header"`
+		// RequestHeader 是请求 id 头名（三态，语义同 SessionHeader，默认 X-Request-Id）。
+		RequestHeader *string `json:"request_header"`
+		// RequestGzip 压缩对话请求体；默认 false（压缩本身即「非官方客户端」信号）。
+		RequestGzip bool `json:"request_gzip"`
+		// RequestGzipMinBytes 是压缩阈值，<=0 归一为 1024。
+		RequestGzipMinBytes int `json:"request_gzip_min_bytes"`
+		// ReasoningFallback 是「正文空、思考非空」时的兜底：promote（默认）/ error。
+		ReasoningFallback string `json:"reasoning_fallback"`
+
+		// OfficialShape 是出站请求形状档位：off（默认，保持旧形状）/ http / full。
+		// 档位是账号级灰度开关，不按请求覆盖——按请求回落会吃掉 handler 的 2s
+		// 退避、挤占换号预算，还可能换 JWT 只换脸（见契约 §6.4）。
+		OfficialShape string `json:"official_shape"`
+		// ShapeCapture 打开「官方形状自检落盘」：把实际出站请求的头部与长度
+		// 指纹写进 ShapeCaptureFile，用于和官方抓包逐项比对。
+		ShapeCapture bool `json:"shape_capture"`
+		// ShapeCaptureFile 是自检落盘路径（空 = 默认 ./data/wire/gateway/chat.jsonl）。
+		ShapeCaptureFile string `json:"shape_capture_file"`
+		// ShapeCaptureBody 是否连正文一起落盘。默认 false：仓库红线「请求归档不含
+		// 正文」；打开后落盘目录会含用户原文，仅取证时短开。
+		ShapeCaptureBody bool `json:"shape_capture_body"`
 
 		// Proxy 是「按账号粘性出口」的 SOCKS5 代理。
 		//
@@ -138,6 +179,9 @@ type Config struct {
 	Prompt struct {
 		Mode string `json:"mode"`
 		File string `json:"file"`
+		// Sanitize 是出站指纹清洗。上游按句式判定「非官方客户端」，
+		// 默认开着（缺省字段 = 开）；关掉只在排障时才需要。
+		Sanitize PromptSanitize `json:"sanitize"`
 	} `json:"prompt"`
 
 	Logging struct {
@@ -327,7 +371,7 @@ func defaults() *Config {
 		Listen:       "0.0.0.0:7867",
 		AuthDir:      "./auths",
 		StateFile:    "./data/state.json",
-		DefaultModel: "raccoon-8c4485",
+		DefaultModel: "sn-deepseek-v4-1-flash-1017",
 		Aliases: map[string]string{
 			"gpt-4o":                     "raccoon-chat-ml-5-5",
 			"gpt-4o-mini":                "raccoon-chat-ml-5-5",
@@ -352,6 +396,19 @@ func defaults() *Config {
 	c.Upstream.Proxy.DialTimeoutSeconds = 10
 	c.Upstream.Proxy.EgressTTLMinutes = 30
 	c.Upstream.CatalogCacheFile = "./data/model_catalog.json"
+	// 出站形状：gzip 默认关（压缩会多一个「非官方客户端」特征）、阈值 1024、
+	// 正文空时把思考原文当正文补发（promote）。
+	c.Upstream.RequestGzipMinBytes = 1024
+	c.Upstream.ReasoningFallback = upstream.ReasoningFallbackPromote
+	// 官方形状默认关：旧形状是既有行为，切换必须显式决定；自检落盘默认关，
+	// 路径落在运行时 data/ 下（不入库），正文默认不落。
+	c.Upstream.OfficialShape = "off"
+	c.Upstream.ShapeCapture = false
+	c.Upstream.ShapeCaptureFile = "./data/wire/gateway/chat.jsonl"
+	c.Upstream.ShapeCaptureBody = false
+	// 两个头名的默认值**不**写进 defaults()：nil 才是「未配置」的载体，
+	// 写进来就等于把「未配置」与「改名为默认名」两种状态合并，回滚/改默认名
+	// 都失去可区分性。生效值由 requestOptionsOf 现算。
 	c.Cooldown.PlanCredit = "12h"
 	c.Cooldown.SoftRate = "60s"
 	c.Cooldown.SoftRateMax = "2h"
@@ -448,6 +505,14 @@ type deprecatedKey struct {
 // 存在的理由只有一个：ParseConfig 用 DisallowUnknownFields（写错键名必须报错），
 // 而删掉一个结构体字段会让所有还写着它的老配置启动即失败。在这里静默摘掉，
 // 日志里说一句；saveConfig 还会顺手把它从磁盘上抹掉，不留「填了没用」的残渣。
+// 本轮「出站请求形状」改动**不删任何键**，所以这张表不新增条目。
+//
+// 方向相反的坑要写在这里（将来回滚时唯一能找到的提示）：新加的
+// upstream.session_header / request_header / request_gzip /
+// request_gzip_min_bytes / reasoning_fallback 五个键，在**旧二进制**里属于
+// 未知键，而旧二进制的 ParseConfig 同样是 DisallowUnknownFields。回滚到旧版本
+// 前必须先从 config.json 删掉这五个键（upstream.proxy.scope 是既有键，不用删），
+// 否则旧进程启动即报「配置项错误」。
 var deprecatedConfigKeys = []deprecatedKey{
 	{
 		Path: []string{"images", "model"},
@@ -638,6 +703,31 @@ func applyDefaults(c *Config) {
 	if strings.TrimSpace(c.Upstream.Proxy.Scope) == "" {
 		c.Upstream.Proxy.Scope = "points"
 	}
+	// 出站形状：只归一 gzip 阈值与兜底模式。
+	//
+	// 两个头名字段这里**什么都不做**——nil 保持 nil（未配置 → 默认头名），
+	// "" 保持 ""（运维故意关掉）。把它们「补成默认名」等于让关停开关永久失效，
+	// 而关停正是上游风控升级时的第一条缓解手段。
+	if c.Upstream.RequestGzipMinBytes <= 0 {
+		c.Upstream.RequestGzipMinBytes = d.Upstream.RequestGzipMinBytes
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Upstream.ReasoningFallback)) {
+	case upstream.ReasoningFallbackError:
+		c.Upstream.ReasoningFallback = upstream.ReasoningFallbackError
+	case upstream.ReasoningFallbackPromote:
+		c.Upstream.ReasoningFallback = upstream.ReasoningFallbackPromote
+	default:
+		c.Upstream.ReasoningFallback = d.Upstream.ReasoningFallback
+	}
+	// 官方形状档位与自检落盘路径的「空 = 未配置」补默认。
+	// 档位只补空值，不做大小写归一——归一留给 validate 与上游 ParseShape，
+	// 这样 env 注入的非法值仍能被消费侧降级而非在此被悄悄改写。
+	if strings.TrimSpace(c.Upstream.OfficialShape) == "" {
+		c.Upstream.OfficialShape = d.Upstream.OfficialShape
+	}
+	if c.Upstream.ShapeCaptureFile == "" {
+		c.Upstream.ShapeCaptureFile = d.Upstream.ShapeCaptureFile
+	}
 	if c.Cooldown.PlanCredit == "" {
 		c.Cooldown.PlanCredit = d.Cooldown.PlanCredit
 	}
@@ -749,6 +839,14 @@ func (c *Config) validate() error {
 		return fmt.Errorf("images.url_fetch_timeout_seconds 不能为负（0 = 默认 30 秒）")
 	}
 
+	// 出站形状档位：写错值必须报错，不能静默回落——用户以为灰度到了 http，
+	// 实际仍是 off，排查起来毫无头绪。空值已在 applyDefaults 补成 off。
+	switch strings.ToLower(strings.TrimSpace(c.Upstream.OfficialShape)) {
+	case "", "off", "http", "full":
+	default:
+		return fmt.Errorf("配置项错误: upstream.official_shape 只能是 off/http/full，实际 %q", c.Upstream.OfficialShape)
+	}
+
 	if !strings.Contains(c.Listen, ":") {
 		return fmt.Errorf("listen 必须是 host:port 形式（当前 %q）", c.Listen)
 	}
@@ -775,6 +873,9 @@ func (c *Config) validate() error {
 	}
 	if c.Prompt.Mode != "" && c.Prompt.Mode != "passthrough" && c.Prompt.Mode != "custom" {
 		return fmt.Errorf("prompt.mode 只能是 passthrough 或 custom（当前 %q）", c.Prompt.Mode)
+	}
+	if err := c.validateSanitize(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -807,6 +908,7 @@ func applyEnv(c *Config) {
 	setStr("XHX_UPSTREAM_ORIGIN", &c.Upstream.Origin)
 	setStr("XHX_UPSTREAM_USER_AGENT", &c.Upstream.UserAgent)
 	setStr("XHX_UPSTREAM_CLIENT_VERSION", &c.Upstream.ClientVersion)
+	setStr("XHX_UPSTREAM_OFFICIAL_SHAPE", &c.Upstream.OfficialShape)
 	setInt("XHX_UPSTREAM_TIMEOUT_SECONDS", &c.Upstream.TimeoutSeconds)
 	setInt("XHX_UPSTREAM_HEADER_TIMEOUT_SECONDS", &c.Upstream.HeaderTimeoutSeconds)
 	setInt("XHX_UPSTREAM_IDLE_TIMEOUT_SECONDS", &c.Upstream.IdleTimeoutSeconds)

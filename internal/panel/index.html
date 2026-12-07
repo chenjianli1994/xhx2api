@@ -110,8 +110,11 @@
             <label class="sel-note">排序
               <select id="accSort" aria-label="排序方式">
                 <option value="default">异常优先</option>
+                <option value="custom">自定义顺序</option>
                 <option value="credits_desc">积分 ↓</option>
                 <option value="credits_asc">积分 ↑</option>
+                <option value="today_desc">今日调用 ↓</option>
+                <option value="net_desc">今日净增 ↓</option>
                 <option value="fails_desc">失败次数 ↓</option>
                 <option value="success_desc">成功次数 ↓</option>
                 <option value="last_used">最近使用</option>
@@ -134,7 +137,7 @@
               <thead>
                 <tr>
                   <th>账号</th><th>积分</th><th>签到</th><th>状态</th>
-                  <th>在途</th><th>请求</th><th>成功率</th><th>延迟</th><th>操作</th>
+                  <th>在途</th><th>请求</th><th>今日</th><th>权重</th><th>有效期</th><th>成功率</th><th>延迟</th><th>操作</th>
                 </tr>
               </thead>
               <tbody></tbody>
@@ -149,7 +152,7 @@
             <button class="pg" id="accNext" type="button">下一页</button>
           </div>
 
-          <p class="hint">「禁用」不参与选号但仍会签到/续期；「暂停」为临时摘流量；「解冻」清掉冷却与熔断计数。</p>
+          <p class="hint">操作列第一个是<b>调度开关</b>：关掉=不参与选号但仍会签到/续期（账号与凭证都保留）；「暂停」为临时摘流量；「解冻」清掉冷却与熔断计数；「有效期」是 access_token 到期日，剩 3 天内变黄、过期变红。</p>
         </div>
 
         <div class="panel" id="scheduler-panel">
@@ -237,6 +240,14 @@
               <tbody></tbody>
             </table>
           </div>
+          <h3 class="subhead">每日积分（按账号 · 近 14 天）</h3>
+          <div class="table-wrap">
+            <table class="grid" id="usage-credits">
+              <thead><tr><th>日期</th><th>账号</th><th>请求</th><th>消耗</th><th>入账</th><th>净增</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <div class="kv-grid" id="usage-weight-plan" style="margin-top:12px"></div>
         </div>
       </section>
 

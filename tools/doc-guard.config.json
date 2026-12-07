@@ -1,0 +1,59 @@
+{
+  "entry": "AGENTS.md",
+  "budgetBytes": 20480,
+  "lineCharLimit": 400,
+  "layers": 2,
+  "requiredSections": [
+    "## 1. 项目结构与分层",
+    "## 2. 常跑命令",
+    "## 3. 排障路由",
+    "## 4. 红线与工作约束",
+    "## 5. 方案状态索引",
+    "## 6. 维护规则"
+  ],
+  "indexDoc": "docs/状态索引.md",
+  "planDir": "docs/方案",
+  "planExemptPatterns": [
+    "提示词",
+    "Goal落地"
+  ],
+  "statuses": [
+    "规划中",
+    "实施中",
+    "部分落地",
+    "已落地",
+    "只读取证"
+  ],
+  "metaStatusField": "status",
+  "metaDateField": "metadata_synced",
+  "checkGitFreshness": true,
+  "assertFrontmatterCoverage": true,
+  "managedBlockMarkers": [],
+  "linkRootPrefixes": [],
+  "autoDetectLinkPrefixes": true,
+  "linkIgnorePatterns": [
+    "^[a-z][a-z0-9+.-]*://",
+    "^(pnpm|npm|yarn|npx|node|bun|deno|python|python3|pip|uv|go|cargo|rustc|java|mvn|gradle|dotnet|git|docker|docker-compose|kubectl|helm|terraform|make|cmake|pwsh|powershell|bash|sh|zsh|cmd|codegraph|tsx|vitest|eslint|prettier|tsc)\\b",
+    "^\\.\\.?/",
+    "^\\.env$",
+    "^/",
+    "^[A-Za-z]:[\\\\/]",
+    "[<>*{}]",
+    "\\.\\.\\.",
+    "::"
+  ],
+  "bareLookupDirs": [
+    "",
+    "docs/"
+  ],
+  "indexRefPrefixes": [],
+  "optionalPrefixes": [],
+  "statusScanDirs": null,
+  "statusScanIgnorePatterns": [
+    "历史归档",
+    "归档",
+    "archive",
+    "CHANGELOG",
+    "node_modules"
+  ]
+}

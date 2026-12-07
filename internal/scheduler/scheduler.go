@@ -54,10 +54,22 @@ type Config struct {
 	Concurrency int
 }
 
+// CreditHook 接收「余额涨了」这一事实（usage.Recorder 实现它）。
+//
+// 为什么用余额增量而不是另调上游流水接口：签到、余额刷新、首登领奖都会让
+// 余额上涨，逐个接口各自上报必然漏报；而余额本身在 NoteCredits 里已经有
+// 前值，取增量是零成本的。
+type CreditHook interface {
+	AddIncome(uid, account string, credits float64, at time.Time)
+}
+
 // Scheduler 是周期任务执行器。
 type Scheduler struct {
 	pool *pool.Pool
 	up   *upstream.Client
+
+	hookMu sync.RWMutex
+	hook   CreditHook
 
 	mu  sync.RWMutex
 	cfg Config
@@ -94,6 +106,38 @@ func New(p *pool.Pool, up *upstream.Client, cfg Config) *Scheduler {
 		lastRun:    map[string]string{},
 		mobileDone: map[string]bool{},
 		results:    map[string]JobResult{},
+	}
+}
+
+// SetCreditHook 注入积分入账接收器（main 装配时调用一次）。
+func (s *Scheduler) SetCreditHook(h CreditHook) {
+	s.hookMu.Lock()
+	s.hook = h
+	s.hookMu.Unlock()
+}
+
+// noteCredits 更新余额，并把「涨了多少」作为当日入账记进用量。
+//
+// 只记上涨：余额下跌是消费，消费已经在请求路径上按 token 估算记账，
+// 这里再记一次会重复计数（余额下跌还包含上游的其它扣减，口径不同）。
+func (s *Scheduler) noteCredits(uid string, credits int64) {
+	prev := int64(0)
+	account := uid
+	if e, ok := s.pool.Get(uid); ok {
+		prev = e.Credits
+		if e.Nickname != "" {
+			account = e.Nickname
+		}
+	}
+	s.pool.NoteCredits(uid, credits)
+	if credits <= prev {
+		return
+	}
+	s.hookMu.RLock()
+	h := s.hook
+	s.hookMu.RUnlock()
+	if h != nil {
+		h.AddIncome(uid, account, float64(credits-prev), time.Now())
 	}
 }
 
@@ -244,7 +288,7 @@ func (s *Scheduler) CheckinAccount(ctx context.Context, a *auth.Auth) CheckinOut
 		return out
 	}
 	out.Credits = credits
-	s.pool.NoteCredits(a.UID, credits)
+	s.noteCredits(a.UID, credits)
 	if checked {
 		out.Status = "already"
 		out.Message = "今日每日积分已到账"
@@ -593,7 +637,7 @@ func (s *Scheduler) RefreshBalances(ctx context.Context) JobResult {
 			continue
 		}
 		result.OK++
-		s.pool.NoteCredits(uid, usage.Remain)
+		s.noteCredits(uid, usage.Remain)
 		s.pool.Update(uid, func(st *pool.State) {
 			st.CreditAt = time.Now().Format(time.RFC3339)
 		})
@@ -622,7 +666,7 @@ func (s *Scheduler) RefreshOne(ctx context.Context, uid string) (upstream.EntUsa
 	if err != nil {
 		return usage, err
 	}
-	s.pool.NoteCredits(uid, usage.Remain)
+	s.noteCredits(uid, usage.Remain)
 	s.pool.Update(uid, func(st *pool.State) { st.CreditAt = time.Now().Format(time.RFC3339) })
 	_ = a.SaveAtomic()
 	return usage, nil

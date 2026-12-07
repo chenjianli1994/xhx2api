@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/rsfree/xhx2api/internal/auth"
+	"github.com/rsfree/xhx2api/internal/creditweight"
 	"github.com/rsfree/xhx2api/internal/livecfg"
 	"github.com/rsfree/xhx2api/internal/pool"
 	"github.com/rsfree/xhx2api/internal/reqlog"
@@ -73,6 +74,11 @@ type Config struct {
 	Logs *Ring
 	// StartedAt 进程启动时刻。
 	StartedAt time.Time
+	// DataDir 是面板自身状态（账号显示顺序、权重计划）的落盘目录。
+	// 空 = 不持久化（只在本进程内生效），用于测试与只读部署。
+	DataDir string
+	// Credit 是积分净增 → 权重倍率的计算源（nil 时权重按 1 处理）。
+	Credit *creditweight.Feed
 }
 
 // Panel 是面板 handler（挂载在 /panel/ 前缀，本包路由带全前缀）。
@@ -81,6 +87,8 @@ type Panel struct {
 	mux    *http.ServeMux
 	logins *loginManager
 	logs   *Ring
+	// order 是账号显示顺序（只影响展示，不影响选号）。
+	order *accountOrder
 
 	// smsPending 记住「刚刚发出去的验证码属于哪条通道」。
 	//
@@ -105,6 +113,7 @@ func New(cfg Config) *Panel {
 		cfg.Logs = NewRing(500)
 	}
 	p := &Panel{cfg: cfg, mux: http.NewServeMux(), logins: newLoginManager(), logs: cfg.Logs}
+	p.order = newAccountOrder(cfg.DataDir)
 	p.routes()
 	return p
 }
@@ -127,7 +136,18 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/usage/reset", p.withAuth(p.usageReset))
 	p.mux.HandleFunc("GET /panel/api/config", p.withAuth(p.getConfig))
 	p.mux.HandleFunc("POST /panel/api/config", p.withAuth(p.saveConfig))
+	// 出口观测：排查「请求变慢 / 出口被 403」时第一眼要看的东西，
+	// 以前只能在日志里翻 egress 缓存，看不了「哪个账号此刻在哪个 IP」。
+	p.mux.HandleFunc("GET /panel/api/proxy", p.withAuth(p.proxyStatus))
 
+	p.mux.HandleFunc("GET /panel/api/accounts/order", p.withAuth(p.accountsOrder))
+	p.mux.HandleFunc("PUT /panel/api/accounts/order", p.withAuth(p.accountsOrderSet))
+	p.mux.HandleFunc("POST /panel/api/accounts/order/move", p.withAuth(p.accountsOrderMove))
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/weight", p.withAuth(p.accountWeight))
+	p.mux.HandleFunc("GET /panel/api/accounts/weights", p.withAuth(p.accountsWeights))
+	p.mux.HandleFunc("GET /panel/api/accounts/weight-plan", p.withAuth(p.weightPlanGet))
+	p.mux.HandleFunc("PUT /panel/api/accounts/weight-plan", p.withAuth(p.weightPlanSet))
+	p.mux.HandleFunc("GET /panel/api/accounts/daily", p.withAuth(p.accountsDaily))
 	p.mux.HandleFunc("POST /panel/api/accounts/import", p.withAuth(p.importAccount))
 	p.mux.HandleFunc("GET /panel/api/accounts/scan", p.withAuth(p.scanClient))
 	p.mux.HandleFunc("POST /panel/api/accounts/scan/import", p.withAuth(p.importScanned))
@@ -145,6 +165,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/bind-device", p.withAuth(p.accountBindDevice))
 	p.mux.HandleFunc("POST /panel/api/accounts/bind-device-all", p.withAuth(p.accountsBindDeviceAll))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/balance", p.withAuth(p.accountBalance))
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/test", p.withAuth(p.accountTest))
 	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/bills", p.withAuth(p.accountBills))
 	p.mux.HandleFunc("GET /panel/api/points", p.withAuth(p.pointsOverview))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/points/claim", p.withAuth(p.pointsClaim))
@@ -285,7 +306,9 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"started_at":     p.cfg.StartedAt.Format(time.RFC3339),
 		"uptime_s":       int(time.Since(p.cfg.StartedAt).Seconds()),
 		"counts":         counts,
-		"accounts":       entries,
+		"accounts":       p.accountViews(entries),
+		"account_order":  p.order.List(),
+		"default_model":  p.cfg.DefaultModel,
 		"login_sessions": p.logins.sessionsCount(),
 		"callback_base":  p.cfg.CallbackBase,
 	}
@@ -546,6 +569,25 @@ func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restart_required": restart})
+}
+
+// proxyStatus 返回每个账号当前用的出口、出口 IP 与失败冷却。
+//
+// 只读缓存、**不发起任何出口探测**：这个接口是拿来在「请求变慢 / 出口被 403」
+// 时快速定位「谁在哪个 IP 上」的，挂进面板自动刷新后不能变成对上游的额外流量。
+// 未开代理时也要 200（enabled:false、accounts:[]），否则面板会把「没开代理」
+// 渲染成接口 500，看着像功能坏了。
+func (p *Panel) proxyStatus(w http.ResponseWriter, r *http.Request) {
+	var uids []string
+	for _, raw := range r.URL.Query()["uid"] {
+		for _, part := range strings.Split(raw, ",") {
+			if uid := strings.TrimSpace(part); uid != "" {
+				uids = append(uids, uid)
+			}
+		}
+	}
+	// Client.ProxyStatus 对 nil 接收者安全（上游未装配时也不 panic）。
+	writeJSON(w, http.StatusOK, p.cfg.Upstream.ProxyStatus(uids))
 }
 
 // ---------------------------------------------------------------------------

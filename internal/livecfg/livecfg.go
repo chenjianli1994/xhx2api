@@ -25,6 +25,13 @@ type Snapshot struct {
 	// PromptMode / PromptText 是 system 提示词注入策略。
 	PromptMode string
 	PromptText string
+	// PromptSanitize 是出站指纹清洗。PromptSanitizeSet 用来区分「快照里明确写了」
+	// 与「快照没这一项」：前者（含显式 false）以快照为准，后者才回落启动值。
+	// 少了这个标志位，面板里关掉清洗会在下一次 Store 时被启动值顶回来。
+	PromptSanitizeSet      bool
+	PromptSanitize         bool
+	PromptSanitizeExtra    []string
+	PromptSanitizeRewrites [][2]string
 	// Aliases 把客户端通用名映射到上游 id；DefaultModel 是请求未给 model 时用的名字。
 	//
 	// 这两项原本只在启动时注入，改完别名必须重启才生效——而面板明明有别名编辑框，
