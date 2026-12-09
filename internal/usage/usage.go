@@ -2,7 +2,7 @@
 //
 // 小浣熊按**积分**计费，而 token 数与积分之间没有公开的换算表（上游只在账单里
 // 给结果）。所以 token 数是实测值，积分只做**估算**（Credits 字段），口径与面板
-// 模型页一致：x1 倍率 0.5 分/千 token、每请求最低 2 分、倍率取上游 billing_multiplier。
+// 模型页一致：x1 倍率 0.5 分/千 token、每请求最低 1 分、倍率取上游 billing_multiplier。
 // 估算值一律标注「≈」，不要当账单用。
 package usage
 
@@ -50,6 +50,10 @@ type Event struct {
 	Credits float64 `json:"credits,omitempty"`
 	// Multiplier 是本次用到的模型倍率（估算依据，排障时能看出为什么扣这么多）。
 	Multiplier float64 `json:"multiplier,omitempty"`
+	// FP 是外发 body 的指纹。客户端在失败后会把同一条消息原样重发，
+	// 每次都是独立 HTTP 请求，网关不去重就只能看着「今日调用」翻 5 倍。
+	// 空 = 不参与去重（生图、健康检查等）。
+	FP string `json:"fp,omitempty"`
 }
 
 // DayBucket 是按日聚合。
@@ -79,7 +83,86 @@ type AccountDay struct {
 	Total    int64   `json:"total_tokens"`
 	Credits  float64 `json:"credits"`
 	Income   float64 `json:"income"`
+	// UniqueRequests / Repeats 把 Requests 拆成「真正不同的请求」与「同 body 重发」。
+	//
+	// 拆分理由：客户端（dsh 等）失败后按 retryPolicy 原样重发同一条消息，每次都是
+	// 独立 HTTP 请求，网关如实计数就会让「今日调用」看起来翻好几倍。Requests 仍是
+	// 真实收到的请求数（计费口径），UniqueRequests 才是「用户发了几句话」。
+	UniqueRequests int64 `json:"unique_requests,omitempty"`
+	Repeats        int64 `json:"repeats,omitempty"`
+	// BalanceOpen / BalanceAt 是当天**第一次**拿到的真实余额与时刻；
+	// BalanceSpent 是当天最后余额相对它的下降量（真实扣分），负数代表当天净涨。
+	//
+	// 为什么单开一组字段而不是修正 Credits：Credits 是「token × 假设单价」的估算，
+	// 与上游实际扣费差一个数量级（实测同一天估算 635 分、余额只掉 7 分），而
+	// 单价从未有证据。真实扣分只能从余额差读出来，两者口径不同不能互相覆盖。
+	BalanceOpen   float64   `json:"balance_open,omitempty"`
+	BalanceAt     float64   `json:"balance_at,omitempty"`
+	BalanceOpenAt time.Time `json:"balance_open_at,omitempty"`
+	BalanceTime   time.Time `json:"balance_time,omitempty"`
+	// IncomeAtOpen 是「定开盘那一刻已经到账的累计收入」。
+	//
+	// 用途：开盘余额晚于零点时（进程当天才起、或账号刚导入），Income 里含开盘前
+	// 到账的奖励，直接拿它减余额差会把开盘前的收入算成「这段时间的消耗」。扣掉
+	// 这个基线，`Income - IncomeAtOpen` 才是开盘之后真正到账的部分。
+	IncomeAtOpen float64 `json:"income_at_open,omitempty"`
+	// LastAt 是当天最后一次收到请求的时刻（面板「最近 X 分钟前」）。
+	//
+	// 单独记在按天表里而不是复用 AccountStat.LastUsed：后者是跨天的，
+	// 「今天还没调过」和「三天前调过」在按天视角下都是空，混用会显示错。
+	LastAt time.Time `json:"last_at,omitempty"`
 }
+
+// Spent 返回余额下降量（正 = 扣分，负 = 当天净涨）；没有余额采样时为 0。
+//
+// 它是**存量**变化，不是「今天花了多少」：签到到账会让它变负。要算消耗请用
+// SpendReal；也不要拿 Income - Spent 当净增，那会把收入算两遍。
+func (d AccountDay) Spent() float64 {
+	if !d.HasBalance() {
+		return 0
+	}
+	return Round2(d.BalanceOpen - d.BalanceAt)
+}
+
+// NetChange 是「今日净增值」= 今日到账 - 今日真实消耗，与面板副行的
+// 「获 X · 耗 Y」严格自洽（X - Y 就是它）。
+//
+// 为什么不用余额差直接当净增：开盘采样常常晚于零点（进程当天才起、账号当天
+// 才导入），那段余额差只覆盖「开盘→现在」，会把开盘前到账的奖励丢在净增之外
+// ——用户看到「获 9,300 · 耗 0」却净增 0，会以为账算错了。用收入减消耗，
+// 至少把「今天到底涨了多少」按已知的两项算出来；已知项本身不全（开盘前的
+// 消耗没计入）这件事由面板的「自HH:MM」标注，不藏在数字里。
+func (d AccountDay) NetChange() float64 {
+	if !d.HasBalance() {
+		return Round2(d.Income - d.Credits)
+	}
+	spend, _ := d.SpendReal()
+	return Round2(d.Income - spend)
+}
+
+// SpendReal 返回「今日真实消耗」以及它是否来自余额采样。
+//
+// 口径：开盘之后到账的收入，减去同一时段的余额净变化。收入不是消耗，
+// 所以必须先把收入从余额变化里剥出来：
+//
+//	消耗 = (Income - IncomeAtOpen) - (BalanceAt - BalanceOpen)
+//
+// 结果钳到 0：流水的到账时刻与余额采样时刻不可能严格同源，低个几分钱时
+// 会算出负消耗，那没有意义。
+func (d AccountDay) SpendReal() (float64, bool) {
+	if !d.HasBalance() {
+		return Round2(d.Credits), false
+	}
+	income := d.Income - d.IncomeAtOpen
+	spend := income - (d.BalanceAt - d.BalanceOpen)
+	if spend < 0 {
+		spend = 0
+	}
+	return Round2(spend), true
+}
+
+// HasBalance 表示当天有真实余额采样。
+func (d AccountDay) HasBalance() bool { return d.BalanceOpen > 0 }
 
 // Net 是当天净增（收入 - 消耗）。
 func (d AccountDay) Net() float64 { return Round2(d.Income - d.Credits) }
@@ -116,7 +199,12 @@ type Recorder struct {
 	// recent 是最近 200 条明细（面板「用量明细」）。
 	recent []Event
 	dirty  bool
+	// fpSeen 记「某天某账号某 body 指纹」最后一次出现时刻，用于把重发折叠出来。
+	fpSeen map[string]time.Time
 }
+
+// 重发窗口：客户端重试通常在几秒内，超过这个时长就是用户自己又发了一遍。
+const repeatWindow = 10 * time.Minute
 
 const (
 	maxRecent = 200
@@ -189,8 +277,37 @@ func (r *Recorder) Record(ev Event) {
 		ad.Requests++
 		ad.Total += ev.Total
 		ad.Credits += ev.Credits
+		// 取较新的一条：回放/补录的旧事件可能晚到，不能把「最近调用」往回拨。
+		if ev.Time.After(ad.LastAt) {
+			ad.LastAt = ev.Time
+		}
 		if ev.Status >= 400 || ev.ErrorKind != "" {
 			ad.Failures++
+		}
+		// 同一条消息的重发只算一次「调用」：客户端失败重试会把同 body 打 N 遍。
+		if ev.FP == "" {
+			ad.UniqueRequests++
+		} else {
+			key := day + "\x00" + ev.UID + "\x00" + ev.FP
+			if r.fpSeen == nil {
+				r.fpSeen = map[string]time.Time{}
+			}
+			if last, ok := r.fpSeen[key]; ok && ev.Time.Sub(last) <= repeatWindow {
+				ad.Repeats++
+			} else {
+				ad.UniqueRequests++
+			}
+			r.fpSeen[key] = ev.Time
+			// 指纹表只服务 10 分钟窗口，攒到一定规模就顺手清一次过期项，
+			// 否则长跑进程会把它养成第二张全量索引。
+			if len(r.fpSeen) > 8192 {
+				cutoff := ev.Time.Add(-repeatWindow)
+				for k, t := range r.fpSeen {
+					if t.Before(cutoff) {
+						delete(r.fpSeen, k)
+					}
+				}
+			}
 		}
 	}
 	r.recent = append(r.recent, ev)
@@ -236,6 +353,36 @@ func (r *Recorder) AddIncome(uid, account string, credits float64, at time.Time)
 		r.pruneDaysLocked()
 	}
 	r.accountDayLocked(day, uid, account).Income += credits
+	r.dirty = true
+}
+
+// NoteBalance 记一次真实余额采样（余额刷新、签到回包都算）。
+//
+// 当天第一次采样定「开盘余额」，之后每次覆盖「最新余额」；同一天重复采样不累加，
+// 因为余额是**存量**不是流量——累加等于把同一天的余额数了一遍又一遍。
+func (r *Recorder) NoteBalance(uid, account string, balance float64, at time.Time) {
+	if r == nil || uid == "" || balance < 0 {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	day := dayKey(at)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ad := r.accountDayLocked(day, uid, account)
+	// BalanceOpenAt 为零说明这条记录来自「还没记开盘时刻」的旧版本：
+	// 开盘值本身就不可信（可能是半天前采的），必须按新开盘重来，
+	// 否则会算出 spent=0 却让用户以为今天没花积分。
+	if ad.BalanceOpen == 0 || ad.BalanceOpenAt.IsZero() {
+		ad.BalanceOpen = balance
+		ad.BalanceOpenAt = at
+		// 同一时刻把已到账的收入记成基线：这一天的收入若在开盘前就领过，
+		// 它已经体现在开盘余额里，不能再算进开盘之后的消耗。
+		ad.IncomeAtOpen = ad.Income
+	}
+	ad.BalanceAt = balance
+	ad.BalanceTime = at
 	r.dirty = true
 }
 
@@ -373,6 +520,7 @@ func (r *Recorder) Reset() {
 	r.days = map[string]*DayBucket{}
 	r.accDays = map[string]map[string]*AccountDay{}
 	r.recent = nil
+	r.fpSeen = nil
 	r.dirty = true
 	r.mu.Unlock()
 	_ = r.Flush()
@@ -441,6 +589,29 @@ func (r *Recorder) load() error {
 	}
 	if payload.AccDays != nil {
 		r.accDays = payload.AccDays
+	}
+	// 迁移：unique_requests/repeats 是后加的字段。旧记录里两者都是 0，
+	// 而历史请求无法折叠（归档不含正文，没有指纹可比），必须把它们计成
+	// 「独立调用」——否则面板会从「323 次」突然变成「1 次」，看起来像
+	// 历史数据丢了。判据是「已折叠数少于原始请求数」时把差额补进 unique，
+	// 补完恒有 unique+repeats == requests，因此可重复执行不会累加。
+	for _, byUID := range r.accDays {
+		for _, d := range byUID {
+			if d == nil {
+				continue
+			}
+			if missing := d.Requests - d.UniqueRequests - d.Repeats; missing > 0 {
+				d.UniqueRequests += missing
+			}
+			// 迁移：income_at_open 也是后加的字段。旧记录里它是 0，直接算
+			// 「开盘后收入 = Income」会把当天所有到账都当成开盘后新增，配合
+			// 余额差就凭空多出一笔消耗。存量数据已经无法区分到账与开盘的先后，
+			// 只能保守地全部当作开盘前（消耗算少，不会虚高）；写回后不为 0，
+			// 因此这条迁移只对升级当天的旧记录生效一次。
+			if d.IncomeAtOpen == 0 && d.Income > 0 && d.HasBalance() {
+				d.IncomeAtOpen = d.Income
+			}
+		}
 	}
 	return nil
 }

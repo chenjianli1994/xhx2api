@@ -621,6 +621,18 @@ table.grid tbody tr:last-child td { border-bottom: 0; }
 }
 .acct-name { font-weight: 550; }
 
+/* 账号行第二行内嵌的状态标签（如「未绑设备」）：这行是 10.5px 等宽小字，
+   标签沿用 .tag 的形状但要压小一号并换回正文族，否则胶囊里是等宽字、
+   且 .tag 的 1px/7px 内边距会把这行行高撑开。 */
+.uid .tag {
+  padding: 0 5px;
+  font-family: var(--sans);
+  font-size: 10px;
+  line-height: 15px;
+  vertical-align: 1px;
+  margin-right: 2px;
+}
+
 /* 账号行的积分进度条：一眼看出「这个号还剩多少」，比纯数字快。 */
 .cred-cell { min-width: 96px; }
 .cred-cell .n { font-variant-numeric: tabular-nums; font-weight: 550; }
@@ -1262,3 +1274,41 @@ input::placeholder, textarea::placeholder { color: var(--ink-3); }
   .logbox { font-size: 11px; padding: 10px 11px; }
   .cfg-grid { grid-template-columns: 1fr; }
 }
+
+/* 配置页：按功能分块（组卡片 + 顶部锚点） */
+.cfg-nav {
+  position: sticky; top: 0; z-index: 3;
+  display: flex; flex-wrap: wrap; gap: 6px;
+  padding: 8px 0 10px;
+  background: linear-gradient(var(--surface) 72%, transparent);
+}
+.cfg-chip {
+  appearance: none; border: 1px solid var(--line);
+  background: var(--surface); color: var(--ink-2);
+  border-radius: 999px; padding: 3px 12px;
+  font: inherit; font-size: 12px; line-height: 1.6; cursor: pointer;
+}
+.cfg-chip:hover { border-color: var(--info); color: var(--info); background: var(--info-soft); }
+.cfg-group {
+  border: 1px solid var(--line); border-radius: 10px;
+  margin: 0 0 12px; background: var(--surface-2); overflow: hidden;
+  transition: box-shadow .2s;
+}
+.cfg-group.cfg-flash { box-shadow: 0 0 0 2px var(--info-soft); }
+.cfg-group-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 14px; cursor: pointer; user-select: none;
+}
+.cfg-group-head h3 { margin: 0; font-size: 13.5px; font-weight: 600; color: var(--ink); }
+.cfg-group-desc { display: block; margin-top: 2px; font-size: 11px; color: var(--ink-3); }
+.cfg-group-meta { display: flex; align-items: center; gap: 10px; flex: none; }
+.cfg-count { font-size: 11px; color: var(--ink-3); }
+.cfg-caret { color: var(--ink-3); transition: transform .15s; display: inline-block; }
+.cfg-group.collapsed .cfg-caret { transform: rotate(-90deg); }
+.cfg-group.collapsed .cfg-group-body { display: none; }
+.cfg-group-body { padding: 2px 14px 10px; border-top: 1px solid var(--line-soft); }
+.cfg-section > h4 {
+  font-size: 12px; font-weight: 600; color: var(--ink-2);
+  margin: 12px 0 8px; padding-bottom: 5px; border-bottom: 1px dashed var(--line-soft);
+}
+.cfg-group-body .cfg-section { margin: 10px 0 2px; }

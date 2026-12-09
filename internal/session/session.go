@@ -17,15 +17,36 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
+// DefaultMaxBindings 是绑定表与前缀表的默认容量上限。
+//
+// 为什么要上限：这两个表都以客户端可控的会话键/前缀为 key，长期运行会无界增长。
+// 4096 足以覆盖正常并发会话，又不至于让单进程常驻几十万条。
+const DefaultMaxBindings = 4096
+
 // Config 是路由参数。
 type Config struct {
 	TTL        time.Duration // 绑定有效期
 	GCInterval time.Duration // 清理周期
+	// MaxBindings 是绑定表与前缀表共用的容量上限（契约 D3）；<=0 取 DefaultMaxBindings。
+	// 不提供「无上限」语义（契约 D2）。
+	MaxBindings int
+}
+
+// normalizeMaxBindings 把配置值归一到合法容量：<=0 一律回落默认值。
+//
+// 会话层归零、配置层拒负（契约 D12）——本函数只负责「会话层归零」，负数在
+// 配置层 validate() 就会被拒绝，二者分层，互不冲突。
+func normalizeMaxBindings(v int) int {
+	if v <= 0 {
+		return DefaultMaxBindings
+	}
+	return v
 }
 
 // binding 是一条会话 → 账号的绑定。
@@ -38,13 +59,24 @@ type binding struct {
 type Router struct {
 	cfg Config
 
+	// maxBindings 是当归一后的容量，bindings 与 prefixes 共用（契约 D3）。
+	maxBindings int
+
 	mu       sync.Mutex
 	bindings map[string]binding
-	// prefixes 记录见过的前缀指纹种类数（只记 key，不记内容）。
-	prefixes map[string]struct{}
+	// prefixes 记录见过的前缀指纹及其最近一次出现时间（只记 key 与时间，不记内容）。
+	// 值从 struct{} 改成 time.Time：淘汰需要 lastSeen 排序（契约 §2.3）。
+	prefixes map[string]time.Time
+
 	sessions int64
 	hits     int64
 	misses   int64
+
+	// evicted / prefixesEvicted 是「因触顶清理被删」的累计条数（契约 D7：含先清过期那一步；
+	// 周期 gc() 的到期清理不计）。
+	evicted         int64
+	prefixesEvicted int64
+
 	stop     chan struct{}
 	stopOnce sync.Once
 }
@@ -58,10 +90,11 @@ func New(cfg Config) *Router {
 		cfg.GCInterval = 5 * time.Minute
 	}
 	r := &Router{
-		cfg:      cfg,
-		bindings: map[string]binding{},
-		prefixes: map[string]struct{}{},
-		stop:     make(chan struct{}),
+		cfg:         cfg,
+		maxBindings: normalizeMaxBindings(cfg.MaxBindings),
+		bindings:    map[string]binding{},
+		prefixes:    map[string]time.Time{},
+		stop:        make(chan struct{}),
 	}
 	go r.gcLoop()
 	return r
@@ -88,12 +121,21 @@ func (r *Router) gcLoop() {
 func (r *Router) gc() {
 	now := time.Now()
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	// 绑定：过期的全删。
 	for key, b := range r.bindings {
 		if b.expireAt.Before(now) {
 			delete(r.bindings, key)
 		}
 	}
-	r.mu.Unlock()
+	// 前缀：只删 2×TTL 未再出现的（契约 D7：这一步不计入 PrefixesEvicted）。
+	// 前缀本身没有「过期」概念，只有长时间不再出现才回收。
+	staleBefore := now.Add(-2 * r.cfg.TTL)
+	for prefix, lastSeen := range r.prefixes {
+		if lastSeen.Before(staleBefore) {
+			delete(r.prefixes, prefix)
+		}
+	}
 }
 
 // Lookup 查会话绑定的账号；未绑定/已过期返回空。
@@ -122,10 +164,117 @@ func (r *Router) Bind(sessionKey, uid string) {
 	if sessionKey == "" || uid == "" {
 		return
 	}
+	now := time.Now()
 	r.mu.Lock()
-	r.bindings[sessionKey] = binding{uid: uid, expireAt: time.Now().Add(r.cfg.TTL)}
+	defer r.mu.Unlock()
+	// 「键是否已存在」的判断必须与写入、淘汰在同一个临界区内完成（契约硬约束）：
+	// 锁外先查长度再进锁，会造出并发窗口，让淘汰把并发写入的键误删。
+	_, existed := r.bindings[sessionKey]
+	r.bindings[sessionKey] = binding{uid: uid, expireAt: now.Add(r.cfg.TTL)}
 	r.sessions++
-	r.mu.Unlock()
+	// 已存在的键只续期、不触发淘汰（契约 §2.3 / 禁止项）；只有新键写入后可能触顶。
+	if !existed && len(r.bindings) > r.maxBindings {
+		r.evicted += int64(r.pruneBindingsLocked(now, sessionKey))
+	}
+}
+
+// pruneBindingsLocked 在 holding r.mu 的前提下把绑定表压回 maxBindings。
+//
+// 三步（契约 D7，返回值为本次删除条数，含先清过期的部分）：
+//  1. 先删已过期的——它们本就不该占容量，尽早回收，且优先于淘汰最旧活键；
+//  2. 仍超限则按 expireAt 升序淘汰最旧的；
+//  3. expireAt 相等时按 key 字典序，保证同一毫秒写入多条时可复现（不 flaky）。
+//
+// keep 是刚刚写入的键，永不删除。
+func (r *Router) pruneBindingsLocked(now time.Time, keep string) int {
+	removed := 0
+	for key, b := range r.bindings {
+		if key == keep {
+			continue
+		}
+		if b.expireAt.Before(now) {
+			delete(r.bindings, key)
+			removed++
+		}
+	}
+	if len(r.bindings) <= r.maxBindings {
+		return removed
+	}
+	type kv struct {
+		key      string
+		expireAt time.Time
+	}
+	cands := make([]kv, 0, len(r.bindings))
+	for key, b := range r.bindings {
+		if key == keep {
+			continue
+		}
+		cands = append(cands, kv{key: key, expireAt: b.expireAt})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if !cands[i].expireAt.Equal(cands[j].expireAt) {
+			return cands[i].expireAt.Before(cands[j].expireAt)
+		}
+		return cands[i].key < cands[j].key
+	})
+	for _, c := range cands {
+		if len(r.bindings) <= r.maxBindings {
+			break
+		}
+		delete(r.bindings, c.key)
+		removed++
+	}
+	return removed
+}
+
+// prunePrefixesLocked 在 holding r.mu 的前提下把前缀表压回 maxBindings。
+//
+// 与绑定不同，前缀没有 expireAt，用 lastSeen 近似：
+//  1. 先删 2×TTL 未再出现的（与 gc 同口径）；
+//  2. 仍超限则按 lastSeen 升序淘汰最久未出现的；
+//  3. lastSeen 相等时按 prefix 字典序，保证同一毫秒写入多条时可复现（契约 S14）。
+//
+// keep 是本次刚触碰的 prefix，永不删除。返回值本次删除条数。
+func (r *Router) prunePrefixesLocked(now time.Time, keep string) int {
+	removed := 0
+	staleBefore := now.Add(-2 * r.cfg.TTL)
+	for prefix, lastSeen := range r.prefixes {
+		if prefix == keep {
+			continue
+		}
+		if lastSeen.Before(staleBefore) {
+			delete(r.prefixes, prefix)
+			removed++
+		}
+	}
+	if len(r.prefixes) <= r.maxBindings {
+		return removed
+	}
+	type kv struct {
+		prefix   string
+		lastSeen time.Time
+	}
+	cands := make([]kv, 0, len(r.prefixes))
+	for prefix, lastSeen := range r.prefixes {
+		if prefix == keep {
+			continue
+		}
+		cands = append(cands, kv{prefix: prefix, lastSeen: lastSeen})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if !cands[i].lastSeen.Equal(cands[j].lastSeen) {
+			return cands[i].lastSeen.Before(cands[j].lastSeen)
+		}
+		return cands[i].prefix < cands[j].prefix
+	})
+	for _, c := range cands {
+		if len(r.prefixes) <= r.maxBindings {
+			break
+		}
+		delete(r.prefixes, c.prefix)
+		removed++
+	}
+	return removed
 }
 
 // Forget 解除会话绑定（账号冷却/失败换号时调用）。
@@ -139,13 +288,20 @@ func (r *Router) Forget(sessionKey string) {
 }
 
 // NotePrefix 记录一个前缀指纹（用于「前缀种数」观测）。
+//
+// 它是 prefixes 唯一的淘汰触发点（契约 B3）：只有这里写入新前缀后可能触顶，
+// 因此淘汰逻辑集中在此，Lookup/Bind 等每请求热点不动前缀表。
 func (r *Router) NotePrefix(prefix string) {
 	if prefix == "" {
 		return
 	}
+	now := time.Now()
 	r.mu.Lock()
-	r.prefixes[prefix] = struct{}{}
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	r.prefixes[prefix] = now
+	if len(r.prefixes) > r.maxBindings {
+		r.prefixesEvicted += int64(r.prunePrefixesLocked(now, prefix))
+	}
 }
 
 // Stats 返回观测数据。
@@ -158,6 +314,12 @@ type Stats struct {
 	HitRate    float64 `json:"hit_rate"`
 	TTLSeconds int     `json:"ttl_seconds"`
 	Enabled    bool    `json:"enabled"`
+
+	// 以下三个是新增的 JSON 契约字段（契约 §2.7），都不带 omitempty：
+	// 面板/`/status` 靠它们渲染容量与淘汰计数，缺字段会被前端当作「无数据」。
+	MaxBindings     int   `json:"max_bindings"` // 未启用时为 0（零值形态），Router 恒为归一后的容量
+	Evicted         int64 `json:"evicted"`
+	PrefixesEvicted int64 `json:"prefixes_evicted"`
 }
 
 // Stats 取当前观测。
@@ -168,6 +330,7 @@ func (r *Router) Stats() Stats {
 		Bindings: len(r.bindings), Prefixes: len(r.prefixes),
 		Sessions: r.sessions, Hits: r.hits, Misses: r.misses,
 		TTLSeconds: int(r.cfg.TTL.Seconds()), Enabled: true,
+		MaxBindings: r.maxBindings, Evicted: r.evicted, PrefixesEvicted: r.prefixesEvicted,
 	}
 	if total := r.hits + r.misses; total > 0 {
 		st.HitRate = float64(r.hits) / float64(total)

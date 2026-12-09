@@ -20,6 +20,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rsfree/xhx2api/internal/pool"
+	"github.com/rsfree/xhx2api/internal/session"
 	"github.com/rsfree/xhx2api/internal/upstream"
 )
 
@@ -149,6 +151,15 @@ type Config struct {
 		DegradeCooldown    string  `json:"degrade_cooldown"`
 		IdleWeightPerHour  float64 `json:"idle_weight_per_hour"`
 		IdleWeightMax      float64 `json:"idle_weight_max"`
+		// DueWeight6H/1D/3D/7D 是「到期积分紧迫度」四档的固定加成，移植自
+		// workbuddy2api 的 pool.due_weight_*（见 internal/pool 的 weightOf）。
+		// 命中最紧迫的一档加固定分，四档互斥不叠加；**0 = 关闭该档**（有效配置，
+		// 不是「未配置」——未配置时用下面 defaults() 的出厂值）。
+		// 判档窗口固定 6h/24h/72h/168h，与每日积分 7 天有效期对齐，不做配置。
+		DueWeight6H float64 `json:"due_weight_6h"`
+		DueWeight1D float64 `json:"due_weight_1d"`
+		DueWeight3D float64 `json:"due_weight_3d"`
+		DueWeight7D float64 `json:"due_weight_7d"`
 	} `json:"pool"`
 
 	Schedule struct {
@@ -170,6 +181,12 @@ type Config struct {
 		Enabled    bool   `json:"enabled"`
 		TTL        string `json:"ttl"`
 		GCInterval string `json:"gc_interval"`
+		// MaxBindings 是绑定表与前缀表共用的容量上限（0 = 默认 4096）。
+		//
+		// 为什么需要上限：绑定表原来无界，每个新会话 id（客户端每次都换 id 时就是
+		// 每个请求）都会留一条，长跑进程的内存只涨不落。上限是「容量」不是「开关」，
+		// 契约明确规定不提供「无上限」语义，所以 0 归默认、负数报错（见 validate）。
+		MaxBindings int `json:"max_bindings"`
 		// PrefixAffinity 没有显式会话 id 时也按消息前缀粘性路由（默认 false）。
 		// 打开后同一 system 的所有请求会钉在同一个号上——风控特征更像真人，
 		// 但多号池会退化；单用户 / 单客户端场景建议保持关闭。
@@ -207,6 +224,12 @@ type Config struct {
 
 	Panel struct {
 		Title string `json:"title"`
+		// ClientPath 是官方客户端 exe 的全路径，供面板「登录到客户端」用。
+		//
+		// 留空时后端从正在运行的客户端进程反查（只认目录含
+		// raccoonoffice-desktop 的），这在本机部署下足够；服务器部署
+		// （Docker/Linux）本机没有客户端，留空即可，该功能会明确报错。
+		ClientPath string `json:"client_path"`
 	} `json:"panel"`
 
 	// Import 是「从本机客户端目录捡账号」的配置。
@@ -425,6 +448,13 @@ func defaults() *Config {
 	c.Pool.DegradeCooldown = "10m"
 	c.Pool.IdleWeightPerHour = 0.5
 	c.Pool.IdleWeightMax = 5
+	// 到期积分四档出厂加成（移植自 workbuddy2api 默认 12/8/5/3）。放在
+	// defaults() 而不是 applyDefaults()：后者按「<=0 回落到默认」处理，会把用户
+	// 显式填的 0（= 关闭该档）救回来，那正是「改了配置没反应」的最难查形态。
+	c.Pool.DueWeight6H = pool.DefaultDueWeight6H
+	c.Pool.DueWeight1D = pool.DefaultDueWeight1D
+	c.Pool.DueWeight3D = pool.DefaultDueWeight3D
+	c.Pool.DueWeight7D = pool.DefaultDueWeight7D
 	c.Schedule.CheckinHours = []int{9}
 	// 保活必须每小时检查：续期窗口 6h，一天只查一次会漏掉 75% 的临期号
 	// （2026-11-26 线上实证）。收窄小时等于主动放弃覆盖。
@@ -438,6 +468,9 @@ func defaults() *Config {
 	c.SessionSticky.Enabled = true
 	c.SessionSticky.TTL = "30m"
 	c.SessionSticky.GCInterval = "5m"
+	// 默认容量来自会话包，不在这里另写一个 4096：两份数字迟早会漂，
+	// 而「配置默认值」与「会话层回落值」必须是同一个口径。
+	c.SessionSticky.MaxBindings = session.DefaultMaxBindings
 	c.Prompt.Mode = "passthrough"
 	c.Logging.RequestArchiveEnabled = true
 	c.Logging.RequestRetentionDays = 7
@@ -513,6 +546,12 @@ type deprecatedKey struct {
 // 未知键，而旧二进制的 ParseConfig 同样是 DisallowUnknownFields。回滚到旧版本
 // 前必须先从 config.json 删掉这五个键（upstream.proxy.scope 是既有键，不用删），
 // 否则旧进程启动即报「配置项错误」。
+//
+// 同一类红线再记一条：`session_sticky.max_bindings` 是新增键，旧二进制的
+// SessionSticky 结构体里没有它，而旧二进制同样用 DisallowUnknownFields。
+// 回滚到不认识这个键的版本之前，必须先从 config.json 把 session_sticky.max_bindings
+// 删掉（面板保存会把它写回去，所以回滚时先停面板再改文件），否则旧进程启动即报
+// 「配置项错误」——这条比上面五个更险：上限是默认就生效的键，几乎每个实例都有。
 var deprecatedConfigKeys = []deprecatedKey{
 	{
 		Path: []string{"images", "model"},
@@ -794,6 +833,12 @@ func applyDefaults(c *Config) {
 	if c.SessionSticky.GCInterval == "" {
 		c.SessionSticky.GCInterval = d.SessionSticky.GCInterval
 	}
+	// 只补「等零」。负数必须留给 validate 拒掉（契约 D12）：这里若写 <= 0，
+	// 用户填的 -1 会静默变成 4096，那条负数校验永远走不到，
+	// 「配置写错」就退化成「配置没生效」——最难查的一类问题。
+	if c.SessionSticky.MaxBindings == 0 {
+		c.SessionSticky.MaxBindings = d.SessionSticky.MaxBindings
+	}
 	if c.Prompt.Mode == "" {
 		c.Prompt.Mode = d.Prompt.Mode
 	}
@@ -847,6 +892,38 @@ func (c *Config) validate() error {
 		return fmt.Errorf("配置项错误: upstream.official_shape 只能是 off/http/full，实际 %q", c.Upstream.OfficialShape)
 	}
 
+	// 容量上限的负数只可能来自人手写错（0 已在 applyDefaults 补成 4096），
+	// 所以必须在这里明确拒掉，而不是让会话层悄悄归零（契约 D12 的分层口径：
+	// 配置层拒负，会话层才做 <=0 归零）。
+	if c.SessionSticky.MaxBindings < 0 {
+		return fmt.Errorf("session_sticky.max_bindings 不能为负（0 = 默认 4096，实际 %d）", c.SessionSticky.MaxBindings)
+	}
+
+	// 选号策略写错必须报错，不能静默回落（契约 D6）：旧实现对未知策略名一声不响
+	// 地按轮转跑，「最少在途」「加权」配了等于没配，用户没有任何线索。
+	// 归一/兜底是装配期 normalizeConfiguredStrategy 的职责，不是这里的许可。
+	if _, err := pool.ParseStrategy(c.Pool.Strategy); err != nil {
+		return fmt.Errorf("配置项错误: pool.strategy %w", err)
+	}
+	// WARN 判据看**入参字符串**，不看 ParseStrategy 的返回值：least_in_flight 与
+	// least_inflight 映到同一个常量，返回值上根本分不出用户写的是哪个（S13）。
+	if c.Pool.Strategy == "least_in_flight" {
+		log.Printf("WARN: pool.strategy=least_in_flight 是旧面板的错值，按 least_inflight 处理")
+	}
+
+	// 到期档加成只拒负值：0 是有效配置（= 关闭该档），不能用 <=0 当「未配置」，
+	// 否则用户想关掉 6 小时档时填 0 会被静默救回 12。
+	for name, v := range map[string]float64{
+		"pool.due_weight_6h": c.Pool.DueWeight6H,
+		"pool.due_weight_1d": c.Pool.DueWeight1D,
+		"pool.due_weight_3d": c.Pool.DueWeight3D,
+		"pool.due_weight_7d": c.Pool.DueWeight7D,
+	} {
+		if v < 0 {
+			return fmt.Errorf("%s 不能为负（0 = 关闭该档）", name)
+		}
+	}
+
 	if !strings.Contains(c.Listen, ":") {
 		return fmt.Errorf("listen 必须是 host:port 形式（当前 %q）", c.Listen)
 	}
@@ -878,6 +955,26 @@ func (c *Config) validate() error {
 		return err
 	}
 	return nil
+}
+
+// normalizeConfiguredStrategy 把 pool.strategy 归一到规范值并回写 cfg，供装配与 /status 共用。
+//
+// 为什么必须是独立可测的纯函数（契约 D10）：装配段原来直接做
+// `pool.Strategy(cfg.Pool.Strategy)` 裸转换，面板写过的 `least_in_flight` /
+// `weighted` 这类历史值原样进了池的 switch，一个 case 都匹配不上，双双落进
+// default 变轮转——「最少在途」「加权」从未真正生效过。把归一放在这里，
+// 既能让 main 只调一次，也能让测试在不启动进程的前提下断言「真的回写了」。
+//
+// 回写 cfg.Pool.Strategy 不是为了好看：/status、面板回显、applyHotConfig
+// 读的都是这个字段，不回写就等于三处各显示各的。
+func normalizeConfiguredStrategy(cfg *Config) pool.Strategy {
+	s, err := pool.ParseStrategy(cfg.Pool.Strategy)
+	if err != nil {
+		log.Printf("WARN: pool.strategy=%q 无法识别，回落轮转: %v", cfg.Pool.Strategy, err)
+		s = pool.StrategyRoundRobin
+	}
+	cfg.Pool.Strategy = string(s) // 归一值回写，面板回显与 /status 都用规范值
+	return s
 }
 
 // applyEnv 用环境变量覆盖（前缀 XHX_，嵌套用 _ 分隔）。
@@ -1146,6 +1243,11 @@ func changedRestartFields(oldCfg, newCfg *Config) []string {
 		{"upstream.origin", oldCfg.Upstream.Origin, newCfg.Upstream.Origin},
 		{"session_sticky.ttl", oldCfg.SessionSticky.TTL, newCfg.SessionSticky.TTL},
 		{"session_sticky.gc_interval", oldCfg.SessionSticky.GCInterval, newCfg.SessionSticky.GCInterval},
+		// 容量与两个开关同样是装配期被 session.Router 捕获的：Router 一旦建好，
+		// 改上限只影响新建的表，改开关也不会摘掉已注入 handler 的 router。
+		{"session_sticky.max_bindings", itoa(oldCfg.SessionSticky.MaxBindings), itoa(newCfg.SessionSticky.MaxBindings)},
+		{"session_sticky.enabled", boolStr(oldCfg.SessionSticky.Enabled), boolStr(newCfg.SessionSticky.Enabled)},
+		{"session_sticky.prefix_affinity", boolStr(oldCfg.SessionSticky.PrefixAffinity), boolStr(newCfg.SessionSticky.PrefixAffinity)},
 		{"logging.request_archive_enabled", boolStr(oldCfg.Logging.RequestArchiveEnabled), boolStr(newCfg.Logging.RequestArchiveEnabled)},
 		{"logging.request_retention_days", itoa(oldCfg.Logging.RequestRetentionDays), itoa(newCfg.Logging.RequestRetentionDays)},
 		{"logging.request_archive_max_mb", itoa(oldCfg.Logging.RequestArchiveMaxMB), itoa(newCfg.Logging.RequestArchiveMaxMB)},
@@ -1298,6 +1400,9 @@ func restartRequiredFields(c *Config) []string {
 		"upstream.idle_timeout_seconds", "upstream.user_agent",
 		"upstream.llm_base", "upstream.auth_base", "upstream.points_base", "upstream.origin",
 		"session_sticky.ttl", "session_sticky.gc_interval",
+		// 上限与两个开关在装配期被 session.Router / handler 捕获，运行期改不了；
+		// 不列进来，用户会以为「保存成功」就等于「上限已经变了」。
+		"session_sticky.max_bindings", "session_sticky.enabled", "session_sticky.prefix_affinity",
 		"logging.request_archive_enabled", "logging.request_retention_days",
 		"logging.request_archive_max_mb", "server.read_timeout",
 		"login.app_name",

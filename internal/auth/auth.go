@@ -57,6 +57,16 @@ type Data struct {
 	UID          string `json:"uid"`
 	Nickname     string `json:"nickname,omitempty"`
 	Email        string `json:"email,omitempty"`
+	// Phone 是上游 user_info 里的手机号（明文，与上游返回一致）。
+	//
+	// 只写进 auths/*.json（不入库、日志不打），面板主行直接显示完整号——
+	// 昵称撞名时它是唯一能一眼分清是哪个号的东西。它不是登录标识，别拿它当凭证。
+	Phone string `json:"phone,omitempty"`
+	// Note 是人工备注（例如「主力号」「公司报销」）。
+	//
+	// 存在账号文件里而不是面板 localStorage：换一台机器打开面板也该看到同一套
+	// 备注，而且行渲染拿到的就是同一份快照，不用额外请求。
+	Note string `json:"note,omitempty"`
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token,omitempty"`
 	// ExpiresAt 是 access_token 到期时刻（Unix 毫秒）；0 = 未知。
@@ -480,6 +490,11 @@ func buildAuth(payload map[string]any) (*Auth, error) {
 		// 上游会把「同一账号不断声明新设备」当成异常。
 		ClientDeviceID: text(payload, "client_device_id"),
 		DeviceBoundAt:  text(payload, "device_bound_at"),
+		// 面板展示用的两个字段同样必须还原：Parse 是白名单提取（不是整份
+		// unmarshal），漏一个键就等于「重启后这条信息消失」。
+		// phone 2026-12-08 踩过：账号行主显示手机号，重启后全变成 uid。
+		Phone: text(payload, "phone", "mobile"),
+		Note:  text(payload, "note", "remark"),
 	}}
 	if a.ExpiresAt == 0 {
 		a.ExpiresAt = JWTExpiry(access)

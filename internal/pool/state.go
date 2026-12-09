@@ -46,9 +46,20 @@ type State struct {
 	// InFlight 是当前在途请求数；不落盘（进程重启后所有在途都随旧进程消失）。
 	InFlight int `json:"-"`
 
+	// SWRRCurrent 是平滑加权轮询的累加器（smooth_weighted 专用），不落盘。
+	//
+	// 与 InFlight 同语义：进程内相位，重启后所有相位一起消失。落盘反而是错的——
+	// 它记录的是「按当前权重各号还欠几次」，一旦权重口径变了（面板改权重、闲置补偿
+	// 随时间推移）旧相位就是错的账，恢复它等于带着一笔糊涂账起跑。
+	SWRRCurrent float64 `json:"-"`
+
 	Credits     int64  `json:"credits,omitempty"`
 	CreditAt    string `json:"credit_at,omitempty"`
 	CheckedInAt string `json:"checked_in,omitempty"`
+	// CreditExpire / CreditExpirePoints 是「最近一批每日积分到期」的上次观测值。
+	// 只由余额刷新写入：balance 接口不给到期时间，得从 bills 的 expire_at 反推。
+	CreditExpire       int64 `json:"credit_expire,omitempty"`
+	CreditExpirePoints int64 `json:"credit_expire_points,omitempty"`
 
 	LastError   string `json:"last_error,omitempty"`
 	LastUsed    int64  `json:"last_used,omitempty"`
@@ -108,6 +119,9 @@ func (p *Pool) Restore(path string) (int, error) {
 			st.DegradeUntil = 0
 		}
 		st.InFlight = 0
+		// 累加器是进程内相位，state.json 里即使被人手工塞了这个键也不能采信：
+		// 上面的权重口径在重启后必然已经变了，旧相位只会把第一轮选号带偏。
+		st.SWRRCurrent = 0
 		if st.Priority <= 0 {
 			st.Priority = 100
 		}
@@ -172,6 +186,9 @@ func (p *Pool) Flush() error {
 		}
 		cp := *st
 		cp.InFlight = 0
+		// tag 是 json:"-"，这里归零属于显式声明意图：将来若有谁把 tag 改掉（比如
+		// 为了排障临时落盘），累加器也不会跟着泄漏到 state.json 里。
+		cp.SWRRCurrent = 0
 		snap.Pool = append(snap.Pool, &cp)
 	}
 	p.mu.RUnlock()

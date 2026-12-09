@@ -197,6 +197,41 @@ func TestPickUIDAndPause(t *testing.T) {
 	}
 }
 
+func TestNoteCreditExpiry(t *testing.T) {
+	dir := t.TempDir()
+	p := New(Config{StateFile: dir + "/state.json"})
+	p.SyncToDir([]*auth.Auth{{Data: auth.Data{UID: "a", AccessToken: "t"}}})
+
+	// 有未过期批次：到期时刻与额度一起进 Entry，面板才有东西可显示。
+	p.NoteCreditExpiry("a", 1900000000, 300)
+	entries := p.List()
+	if len(entries) != 1 || entries[0].CreditExpire != 1900000000 || entries[0].CreditExpirePoints != 300 {
+		t.Fatalf("到期快照没进 Entry: %+v", entries)
+	}
+
+	// 上游这次没给任何未过期批次（例如今天还没发分）：旧值必须清掉，
+	// 否则面板会在批次已经作废之后继续报「即将到期」。
+	p.NoteCreditExpiry("a", 0, 0)
+	entries = p.List()
+	if entries[0].CreditExpire != 0 || entries[0].CreditExpirePoints != 0 {
+		t.Fatalf("清零失败: %+v", entries[0])
+	}
+
+	// 落盘后能读回：重启不该丢到期信息。
+	p.NoteCreditExpiry("a", 1900000000, 300)
+	if err := p.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	p2 := New(Config{StateFile: dir + "/state.json"})
+	p2.SyncToDir([]*auth.Auth{{Data: auth.Data{UID: "a", AccessToken: "t"}}})
+	if _, err := p2.Restore(dir + "/state.json"); err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := p2.Get("a"); !ok || st.CreditExpire != 1900000000 || st.CreditExpirePoints != 300 {
+		t.Fatalf("到期快照没持久化: %+v", st)
+	}
+}
+
 func TestStatePersistRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	p := New(Config{StateFile: dir + "/state.json"})

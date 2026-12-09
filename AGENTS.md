@@ -64,7 +64,8 @@ OpenAI / Anthropic 兼容的多账号 LLM 网关：把上游 `raccoon-*` / `sn-*
 | 生图超时、尺寸被静默压、生图 429 | `docs/方案/生图通道.md` | `internal/server/images_fetch.go` |
 | 扣费对不上、模型倍率、免费模型 | `docs/方案/模型与计费.md` | `RATE_X1_PER_KTOKEN`、模型页 |
 | 面板保存不生效、表格丢滚动/hover | `docs/方案/面板与配置.md` | `internal/panel/app.js` |
-| 账号权重/排序/今日积分不对、倍率不生效 | `docs/方案/账号权重与顺序.md` | `internal/pool` 的 `weightOf`、`internal/creditweight`、`internal/panel/accountorder.go` |
+| 账号权重/排序/今日积分不对、到期加成不生效 | `docs/方案/账号权重与顺序.md` | `internal/pool` 的 `weightOf` / `dueBonusLocked`、`internal/panel/accountorder.go` |
+| 会话粘性、同一对话换了账号、前缀亲和、绑定表容量 | `docs/方案/会话粘性.md` | `internal/session` 的 `Key` / `Bind` / `NotePrefix`、`cmd/server/config.go` 的 `session_sticky` 段 |
 | 出站像不像官方客户端：缺会话/请求头、旁路请求走直连、工具参数与思考链没洗、大请求体没压、错误码只剩 http 429 | `docs/方案/出站信息策略.md` | `internal/upstream` 的 `trace.go`/`request_options.go`/`proxy.go` 的 `identityFor`、`internal/prompt/sanitize_payload.go`、`internal/upstream/errcode.go` |
 | 上游回 429/200109「检测到异常调用或非官方客户端访问」、想确认出站带不带客户端指纹 | `docs/方案/上游契约与实测基线.md` | `internal/prompt/sanitize.go`、`cmd/server/promptsanitize.go`、面板/配置的 `prompt.sanitize`；先在面板点「测连通」（真实发一次对话，`internal/upstream/probe.go`）看是不是整账号被限 |
 
@@ -91,12 +92,13 @@ OpenAI / Anthropic 兼容的多账号 LLM 网关：把上游 `raccoon-*` / `sn-*
 | 状态 | 方案 | 设计文档 | 当前结论 / 缺口 |
 | --- | --- | --- | --- |
 | 已落地 | 上游契约与实测基线 | `docs/方案/上游契约与实测基线.md` | 额度改写 / 错误分类 / 流式终态 / 并发闸都有回归测试；遇到新上游行为先在此登记再改代码 |
-| 部分落地 | 账号与积分签到 | `docs/方案/账号与积分签到.md` | 导入、签到、设备绑定可用；扫码登录落地页 `/login/mp` 仍 404 |
+| 部分落地 | 账号与积分签到 | `docs/方案/账号与积分签到.md` | 导入、签到、设备绑定可用；保活「跳过」分清无票（`no_refresh`，到期需重新登录）与未到窗口；**每日积分要客户端主动领取**（网关无领取能力，签到报 `pending` 并提示去客户端领；账号行「登录客户端」一键把凭证推给客户端并重启（自动备份，客户端会丢 refresh_token，约 30 天重推））；账号列主行显示**完整手机号** + 第二行备注（未绑设备同在这一行显示黄色标签；操作列「备注」按钮，存账号文件）；扫码登录落地页 `/login/mp` 仍 404 |
 | 已落地 | 代理与出口风控 | `docs/方案/代理与出口风控.md` | 按账号粘性出口 + 失败回落直连 5 分钟冷却；代理侧容量抖动需等待重测 |
-| 已落地 | 模型与计费 | `docs/方案/模型与计费.md` | 目录 / 别名 / 倍率与扣费口径已实测；`raccoon-chat-ml-5-5` 倍率按 x1 估 |
+| 已落地 | 模型与计费 | `docs/方案/模型与计费.md` | 目录 / 别名 / 倍率已实测；**单笔扣分下限 1 分**（2026-12-08 账单 99 条：96×1、2×2、1×8，无 0 分）；**估算≠实扣**：按全量 token 估比余额差高一个数量级（缓存命中不计费），面板「今日积分」= 净增（今日获得 − 今日消耗，消耗由余额差反推、估算标「估」），「今日调用」按 body 指纹折叠重发（列内只显示次数 + 最近调用相对时间）；积分列报「最近一批每日积分到期」（只算会作废的批次、天数向下取整）；`raccoon-chat-ml-5-5` 倍率按 x1 估 |
 | 已落地 | 生图通道 | `docs/方案/生图通道.md` | 9 种形态线上通过；生图单账号并发上限 10 未随对话降到 5 复核 |
-| 已落地 | 面板与配置 | `docs/方案/面板与配置.md` | 行签名增量更新 + 双保存语义；样式验证必须落到计算样式 |
-| 已落地 | 账号权重与顺序 | `docs/方案/账号权重与顺序.md` | 手写权重 × 净增倍率（plus 2.0 / minus 0.5）× 闲置补偿三因子相乘；显示顺序只排副本不改调度；每日消耗按 token 估算、入账取余额增量 |
+| 已落地 | 面板与配置 | `docs/方案/面板与配置.md` | 行签名增量更新 + 双保存语义；配置页按 5 个功能组分块（组头可折叠，折叠不丢提交）；样式验证必须落到计算样式 |
+| 已落地 | 账号权重与顺序 | `docs/方案/账号权重与顺序.md` | 手写权重 ×（1 + 到期积分加成 + 闲置补偿）：最近一批每日积分按 6h/1d/3d/7d 分档 +12/8/5/3（0 可关档），净增倍率已移除；`weighted_random` 与 `smooth_weighted` 共用同一 `weightOf`；装配期归一修掉 `least_in_flight`/`weighted` 长期失效；显示顺序只排副本不改调度 |
+| 已落地 | 会话粘性 | `docs/方案/会话粘性.md` | 显式头 / body 会话字段 → 消息前缀指纹推导会话键，TTL 30m 滑动续期；绑定表与前缀表共用 4096 上限，触顶先清过期再按最旧淘汰；`enabled`/`prefix_affinity`/`max_bindings` 需重启；单进程内存、不跨实例共享 |
 | 只读取证 | 官方客户端探测 | `docs/方案/官方客户端探测.md` | 解包 1.2.7 + 改道录制，确认对话由 box-agent 以 openai-python SDK（`AsyncOpenAI/Python 2.8.0` + 全套 `X-Stainless-*`）走 HTTP/1.1 发出，页面接口另走 Electron 浏览器头；无代码落地 |
 | 部分落地 | 官方出站协议复刻 | `docs/方案/官方出站协议复刻.md` | Tier A 已落地：`official_shape` 三档、对话头 26 项对齐（`AsyncOpenAI/Python 2.8.0`、`X-RACCOON-*`、10 项 `X-Stainless-*`、`x-client-os-version`）、账号级 200109 阶梯降级、形状自检落盘。Tier B（`full` 档）已落地：`tierb.go` 自写 h1 写出器，25 项头按官方**大小写与顺序**发字节，17 条单测含「走向线上字节」的逐行比对。自审修出 5 处池/重试/连接复用缺陷并配回归测试。旁路身份与 body 不动；200109 是否真消除待真机灰度 |
 | 已落地 | 出站信息策略 | `docs/方案/出站信息策略.md` | 派生会话/请求头、旁路请求走账号出口、工具参数与思考链净化、gzip（默认关）、错误码回显、思考兜底；五个新配置键回滚前须删 |

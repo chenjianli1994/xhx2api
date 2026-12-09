@@ -53,7 +53,11 @@
     "degrade_threshold": 5,
     "degrade_cooldown": "10m",
     "idle_weight_per_hour": 0.5,
-    "idle_weight_max": 5
+    "idle_weight_max": 5,
+    "due_weight_6h": 12,
+    "due_weight_1d": 8,
+    "due_weight_3d": 5,
+    "due_weight_7d": 3
   },
   "schedule": {
     "checkin_hours": [
@@ -72,6 +76,7 @@
     "enabled": true,
     "ttl": "30m",
     "gc_interval": "5m",
+    "max_bindings": 4096,
     "prefix_affinity": false
   },
   "prompt": {
@@ -89,7 +94,8 @@
     "min_output_tokens": 2048
   },
   "panel": {
-    "title": "小浣熊网关"
+    "title": "小浣熊网关",
+    "client_path": ""
   },
   "import": {
     "client_dirs": []

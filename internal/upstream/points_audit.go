@@ -69,6 +69,14 @@ func (c *Client) PointAudit(ctx context.Context, a *auth.Auth) (*PointAudit, err
 		// 流水查不到不是致命：余额已经拿到了，就按「什么都没领」展示。
 		bills = nil
 	}
+	// 来源归类必须走 type=income。type=all 恒定只回最近 100 条，重度账号一天几百次
+	// 对话，100 条只覆盖几小时，一次性奖励会被消费行挤出窗口，于是「已领」被判成
+	// 「可补领」，点下去上游幂等回 granted=false（2026-12-07 实测复现）。
+	grants, gerr := c.RecentIncomeBills(ctx, a)
+	if gerr != nil {
+		// 拉不到就退回 all 的行（旧行为：可能误判未领，但不会比不展示更糟）。
+		grants = bills
+	}
 	audit := &PointAudit{
 		UID: a.UID, Remain: usage.Remain, Daily: usage.Daily,
 		Reward: usage.Reward, Topup: usage.Topup, Expire: usage.Expire,
@@ -91,21 +99,23 @@ func (c *Client) PointAudit(ctx context.Context, a *auth.Auth) (*PointAudit, err
 	dailyToday := false
 	cutoff := time.Now().Add(-7 * 24 * time.Hour)
 	for _, row := range bills {
-		if row.Points < 0 {
-			// 消耗单独统计：近 7 天 + 今天，用来估算还能撑几天。
-			at, perr := time.Parse(time.RFC3339, row.CreatedAt)
-			if perr != nil {
-				continue
-			}
-			if at.After(cutoff) {
-				audit.Spent7d += -row.Points
-			}
-			if at.In(shanghaiTZ).Format("2006-01-02") == today {
-				audit.SpentToday += -row.Points
-			}
+		if row.Points >= 0 {
 			continue
 		}
-		if row.Points == 0 {
+		// 消耗单独统计：近 7 天 + 今天，用来估算还能撑几天。
+		at, perr := time.Parse(time.RFC3339, row.CreatedAt)
+		if perr != nil {
+			continue
+		}
+		if at.After(cutoff) {
+			audit.Spent7d += -row.Points
+		}
+		if at.In(shanghaiTZ).Format("2006-01-02") == today {
+			audit.SpentToday += -row.Points
+		}
+	}
+	for _, row := range grants {
+		if row.Points <= 0 {
 			continue
 		}
 		label := row.EventName

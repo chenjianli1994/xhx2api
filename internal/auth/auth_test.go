@@ -54,6 +54,26 @@ func TestParseVariants(t *testing.T) {
 	}
 }
 
+// TestParseRestoresPanelFields 守「面板展示字段也要能从自己写的账号文件读回」。
+//
+// Parse 是白名单提取而不是整份 unmarshal：漏登一个键，表现就是「面板上
+// 这条信息重启后凭空消失」。2026-12-08 踩过 phone：账号行主显示手机号，
+// 重启后全变成 uid，因为 buildAuth 没认 phone/note。
+func TestParseRestoresPanelFields(t *testing.T) {
+	token := makeJWT(t, map[string]any{"user_id": 4465567, "exp": 1792369369})
+	raw := `{"uid":"4465567","access_token":"` + token + `","phone":"13800003118","note":"主力号"}`
+	a, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if a.Phone != "13800003118" {
+		t.Fatalf("phone = %q，重启后账号行会显示成 uid", a.Phone)
+	}
+	if a.Note != "主力号" {
+		t.Fatalf("note = %q，备注会丢", a.Note)
+	}
+}
+
 func TestParseRejectsGarbage(t *testing.T) {
 	for _, raw := range []string{"", "不是 JSON", `{"foo":"bar"}`, `{"access_token":"短"}`} {
 		if _, err := Parse([]byte(raw)); err == nil {

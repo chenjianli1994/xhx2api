@@ -3,6 +3,7 @@ package pool
 import (
 	"math"
 	"testing"
+	"time"
 )
 
 func weightOfUID(t *testing.T, p *Pool, uid string) Entry {
@@ -16,33 +17,107 @@ func weightOfUID(t *testing.T, p *Pool, uid string) Entry {
 	return Entry{}
 }
 
-// 手写权重与积分倍率相乘生效：5（闲置上限）× 3（手写）× 2（净增 plus）= 30。
+// 权重 = (1 + 到期档加成 + 闲置补偿) × 手写权重。
 //
-// 关键回归点：闲置项必须**先**按 IdleWeightMax 钳制再乘另外两个因子，
-// 否则手写权重 10 会被 5 的上限吃掉，面板上「设了没反应」。
-func TestWeightFactorsMultiply(t *testing.T) {
+// 从未用过的号闲置项给满（IdleWeightMax 默认 5），所以基础是 1+5=6；
+// 手写 3 之后是 18。关键回归点：手写权重是**乘数**而不是被闲置上限吃掉
+// （旧实现把总量钳到 5，设 10 等于设 5）。
+func TestWeightBaseIdleAndManual(t *testing.T) {
 	p := newTestPool(t, "a", "b")
-	p.SetCreditMultiplier(func(uid string) float64 {
-		if uid == "a" {
-			return 2 // 今日净增为正 → plus
-		}
-		return 0.5 // 净流出 → minus
-	})
 	if !p.SetWeight("a", 3) {
 		t.Fatal("SetWeight 应当成功")
 	}
 	a := weightOfUID(t, p, "a")
 	b := weightOfUID(t, p, "b")
 
-	if math.Abs(a.Weight-30) > 1e-9 {
-		t.Fatalf("a.Weight=%v want 30", a.Weight)
+	if math.Abs(a.Weight-18) > 1e-9 {
+		t.Fatalf("a.Weight=%v want 18（(1+0+5)×3）", a.Weight)
 	}
-	if math.Abs(a.WeightManual-3) > 1e-9 || math.Abs(a.CreditMult-2) > 1e-9 {
-		t.Fatalf("a 明细=%+v", a)
+	if math.Abs(a.WeightManual-3) > 1e-9 {
+		t.Fatalf("a.WeightManual=%v want 3", a.WeightManual)
 	}
-	if math.Abs(b.Weight-2.5) > 1e-9 {
-		t.Fatalf("b.Weight=%v want 2.5（5 × 1 × 0.5）", b.Weight)
+	if math.Abs(b.Weight-6) > 1e-9 {
+		t.Fatalf("b.Weight=%v want 6（(1+0+5)×1）", b.Weight)
 	}
+	if a.CreditDueTier != 0 || b.CreditDueTier != 0 {
+		t.Fatalf("没有到期快照时档位应为 0，得到 a=%d b=%d", a.CreditDueTier, b.CreditDueTier)
+	}
+}
+
+// 到期积分四档加成：命中最近一档加固定分，四档互斥不叠加。
+// 出厂 12/8/5/3；基准 6（1 + 满闲置 5），所以期望值 18/14/11/9。
+func TestDueWeightTiers(t *testing.T) {
+	cases := []struct {
+		name  string
+		left  time.Duration
+		want  float64
+		tier  int
+	}{
+		{"6 小时内", 3 * time.Hour, 18, 6},
+		{"1 天内", 20 * time.Hour, 14, 24},
+		{"3 天内", 50 * time.Hour, 11, 72},
+		{"7 天内", 100 * time.Hour, 9, 168},
+		{"7 天外", 200 * time.Hour, 6, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := newTestPool(t, "a")
+			p.Configure(func(pc *Config) {
+				pc.DueWeight6H = DefaultDueWeight6H
+				pc.DueWeight1D = DefaultDueWeight1D
+				pc.DueWeight3D = DefaultDueWeight3D
+				pc.DueWeight7D = DefaultDueWeight7D
+			})
+			setCreditExpire(t, p, "a", time.Now().Add(c.left))
+			e := weightOfUID(t, p, "a")
+			if math.Abs(e.Weight-c.want) > 1e-9 {
+				t.Fatalf("left=%v weight=%v want %v", c.left, e.Weight, c.want)
+			}
+			if e.CreditDueTier != c.tier {
+				t.Fatalf("left=%v tier=%d want %d", c.left, e.CreditDueTier, c.tier)
+			}
+		})
+	}
+}
+
+// 0 = 关闭该档（显式配置的有效值），不能当成「未配置」救回默认。
+func TestDueWeightZeroDisablesTier(t *testing.T) {
+	p := newTestPool(t, "a")
+	p.Configure(func(pc *Config) {
+		pc.DueWeight6H = 0
+		pc.DueWeight1D = 0
+		pc.DueWeight3D = 0
+		pc.DueWeight7D = 0
+	})
+	setCreditExpire(t, p, "a", time.Now().Add(2*time.Hour))
+	if e := weightOfUID(t, p, "a"); math.Abs(e.Weight-6) > 1e-9 {
+		t.Fatalf("全档关闭后应当只剩底数+闲置=6，得到 %v", e.Weight)
+	}
+}
+
+// 已过期的批次不再抬权重：到期即作废，不该因为「过期得最狠」把号顶到最高档。
+func TestDueWeightExpiredIgnored(t *testing.T) {
+	p := newTestPool(t, "a")
+	p.Configure(func(pc *Config) { pc.DueWeight6H = DefaultDueWeight6H; pc.DueWeight7D = DefaultDueWeight7D })
+	setCreditExpire(t, p, "a", time.Now().Add(-time.Minute))
+	e := weightOfUID(t, p, "a")
+	if math.Abs(e.Weight-6) > 1e-9 {
+		t.Fatalf("过期批次不该参与加权，得到 %v", e.Weight)
+	}
+	if e.CreditDueTier != 0 {
+		t.Fatalf("过期档位应为 0，得到 %d", e.CreditDueTier)
+	}
+}
+
+func setCreditExpire(t *testing.T, p *Pool, uid string, at time.Time) {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.states[uid]
+	if st == nil {
+		t.Fatalf("账号 %s 没有状态", uid)
+	}
+	st.CreditExpire = at.Unix()
 }
 
 // 未设过手写权重 = 1（不干预），不是 0（0 会让加权随机的总量变 0 而退化成轮转）。

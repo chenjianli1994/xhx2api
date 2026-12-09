@@ -2,11 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/rsfree/xhx2api/internal/session"
 	"github.com/rsfree/xhx2api/internal/upstream"
 )
 
@@ -732,5 +734,226 @@ func TestSaveConfigMergesShapeKeys(t *testing.T) {
 		reread.Upstream.ShapeCaptureFile != "./data/wire/gateway/chat.jsonl" ||
 		reread.Upstream.ShapeCaptureBody || !reread.Upstream.RequestGzip {
 		t.Fatalf("落盘回读后状态不符: %+v", reread.Upstream)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 会话粘性容量 + 选号策略校验（契约 §5 P3）
+
+// TestValidateRejectsUnknownPoolStrategy 守「拼错的策略名必须报错」。
+//
+// 旧实现对未知策略名静默回落轮转：面板写过的 least_in_flight、手写错的
+// smooth_weight 都一样——配了「最少在途」却在跑轮转，日志里一个字都没有。
+// D6 之后只有 least_in_flight 这一个历史别名还算合法，其余拼错必须拦在启动前。
+func TestValidateRejectsUnknownPoolStrategy(t *testing.T) {
+	_, err := ParseConfig([]byte(`{"listen":"127.0.0.1:1","pool":{"strategy":"smooth_weight"}}`))
+	if err == nil {
+		t.Fatal("未知选号策略应当报错（静默回落会让「配了没生效」无处可查）")
+	}
+	if !strings.Contains(err.Error(), "未知选号策略") {
+		t.Fatalf("错误信息应说明是选号策略不认识: %v", err)
+	}
+	// 可取值列表要出现在错误里，否则用户只能去翻代码。
+	if !strings.Contains(err.Error(), "smooth_weighted") {
+		t.Fatalf("错误信息应列出可选规范值（含 smooth_weighted）: %v", err)
+	}
+}
+
+// TestValidateAcceptsSmoothWeighted 守「规范值 + 三个历史别名都能解析」。
+//
+// 别名里有历史事实契约：旧面板真的写出过 least_in_flight / weighted / random，
+// 把它们判错等于让升级即停机。空值走默认（round_robin），也不能报错。
+func TestValidateAcceptsSmoothWeighted(t *testing.T) {
+	for _, v := range []string{
+		"smooth_weighted", "smooth", "swrr",
+		"least_inflight", "least_in_flight", "least",
+		"weighted", "random", "weighted_random",
+		"",
+	} {
+		raw := fmt.Sprintf(`{"listen":"127.0.0.1:1","pool":{"strategy":%q}}`, v)
+		if _, err := ParseConfig([]byte(raw)); err != nil {
+			t.Fatalf("pool.strategy=%q 应当被接受: %v", v, err)
+		}
+	}
+}
+
+// TestSessionMaxBindingsDefaults 守「0 / 缺省 = 4096，显式值原样保留」。
+func TestSessionMaxBindingsDefaults(t *testing.T) {
+	// 默认值必须是同一个口径：配置默认与会话层回落值不许各写一个数字。
+	if session.DefaultMaxBindings != 4096 {
+		t.Fatalf("会话层默认容量 = %d，契约要求 4096", session.DefaultMaxBindings)
+	}
+
+	// 缺省：走 defaults()。
+	cfg, err := ParseConfig([]byte(`{"listen":"127.0.0.1:1"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SessionSticky.MaxBindings != session.DefaultMaxBindings {
+		t.Fatalf("缺省 max_bindings = %d, want %d", cfg.SessionSticky.MaxBindings, session.DefaultMaxBindings)
+	}
+
+	// 显式 0 与缺省同义（0 = 默认，不是「关掉上限」）。
+	cfg, err = ParseConfig([]byte(`{"listen":"127.0.0.1:1","session_sticky":{"max_bindings":0}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SessionSticky.MaxBindings != 4096 {
+		t.Fatalf("显式 0 应补成默认 4096，得到 %d", cfg.SessionSticky.MaxBindings)
+	}
+
+	// 显式正整数原样保留。
+	cfg, err = ParseConfig([]byte(`{"listen":"127.0.0.1:1","session_sticky":{"max_bindings":1024}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SessionSticky.MaxBindings != 1024 {
+		t.Fatalf("显式 1024 被改写为 %d", cfg.SessionSticky.MaxBindings)
+	}
+}
+
+// TestSessionMaxBindingsNegativeRejected 守 D12 的分层：配置层拒负。
+//
+// 若 applyDefaults 写成 <= 0，负数会在这里之前被补成 4096，这条断言就永远绿的
+// ——它同时也守着「applyDefaults 只处理等零」这一行。
+func TestSessionMaxBindingsNegativeRejected(t *testing.T) {
+	_, err := ParseConfig([]byte(`{"listen":"127.0.0.1:1","session_sticky":{"max_bindings":-5}}`))
+	if err == nil {
+		t.Fatal("负的 max_bindings 必须报错（不能被 applyDefaults 吃成默认值）")
+	}
+	if !strings.Contains(err.Error(), "session_sticky.max_bindings") {
+		t.Fatalf("错误信息应点出配置路径: %v", err)
+	}
+}
+
+// TestKnownConfigKeysIncludeSessionMaxBindings 守 replaceMaps 的「已知子键」建模。
+//
+// knownSubKeys 按结构体 tag 反推：漏了 max_bindings，JSON 编辑器（整体覆盖语义）
+// 就会把它当成「面板不管的未知键」原样保留，用户删掉它保存后它又冒出来。
+func TestKnownConfigKeysIncludeSessionMaxBindings(t *testing.T) {
+	if !knownTopKeys["session_sticky"] {
+		t.Fatal("session_sticky 不在 knownTopKeys")
+	}
+	if !knownSubKeys["session_sticky"]["max_bindings"] {
+		t.Fatal("session_sticky.max_bindings 不在 knownSubKeys，整体覆盖语义会保留它")
+	}
+}
+
+// TestRestartRequiredIncludesSessionStickyFlags 守「改完要提示重启」。
+//
+// Router 的上限、enabled 与 prefix_affinity 都是装配期被捕获的：不列进来，
+// 用户会以为保存成功就等于生效，而实际要重启。
+func TestRestartRequiredIncludesSessionStickyFlags(t *testing.T) {
+	set := map[string]bool{}
+	for _, f := range restartRequiredFields(defaults()) {
+		set[f] = true
+	}
+	for _, want := range []string{
+		"session_sticky.max_bindings",
+		"session_sticky.enabled",
+		"session_sticky.prefix_affinity",
+	} {
+		if !set[want] {
+			t.Fatalf("%s 应当在需重启清单里，实际 %v", want, set)
+		}
+	}
+}
+
+// TestChangedRestartFieldsDetectsSessionFlags 守「只报真的变了的」。
+//
+// 恒返回全量清单会让每次保存都弹一串提示，久了就被无视，真正要重启时反而错过。
+func TestChangedRestartFieldsDetectsSessionFlags(t *testing.T) {
+	a, err := ParseConfig([]byte(`{"listen":"127.0.0.1:1"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := ParseConfig([]byte(`{"listen":"127.0.0.1:1","session_sticky":{"enabled":false,"prefix_affinity":true,"max_bindings":16}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, f := range changedRestartFields(a, b) {
+		got[f] = true
+	}
+	for _, want := range []string{
+		"session_sticky.max_bindings",
+		"session_sticky.enabled",
+		"session_sticky.prefix_affinity",
+	} {
+		if !got[want] {
+			t.Fatalf("改 %s 应当提示重启，实际 %v", want, got)
+		}
+	}
+
+	// 完全相同的一份配置不该报任何 session_sticky 项。
+	got = map[string]bool{}
+	for _, f := range changedRestartFields(b, b) {
+		got[f] = true
+	}
+	for _, no := range []string{
+		"session_sticky.max_bindings",
+		"session_sticky.enabled",
+		"session_sticky.prefix_affinity",
+	} {
+		if got[no] {
+			t.Fatalf("配置未变却报了 %s", no)
+		}
+	}
+}
+
+// TestNormalizeConfiguredStrategy 守 D10 的唯一验收点：归一 + 回写。
+//
+// 装配段原来裸转换 `pool.Strategy(cfg.Pool.Strategy)`，历史值一个 case 都匹配不上、
+// 双双落进 default 变轮转；这条测试断言的不只是返回值，还有 cfg.Pool.Strategy
+// 被真的改写了——不回写，/status 与面板会继续显示旧值，两边长期不一致。
+// 期望值一律写字面量，不用常量自我循环（那等于什么都没断言）。
+func TestNormalizeConfiguredStrategy(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"weighted", "weighted_random"},
+		{"random", "weighted_random"},
+		{"least_in_flight", "least_inflight"},
+		{"least", "least_inflight"},
+		{"smooth", "smooth_weighted"},
+		{"swrr", "smooth_weighted"},
+		{"bogus", "round_robin"},
+	}
+	for _, c := range cases {
+		cfg := &Config{}
+		cfg.Pool.Strategy = c.in
+		got := normalizeConfiguredStrategy(cfg)
+		if string(got) != c.want {
+			t.Fatalf("normalizeConfiguredStrategy(%q) = %q, want %q", c.in, string(got), c.want)
+		}
+		if cfg.Pool.Strategy != c.want {
+			t.Fatalf("输入 %q 后 cfg.Pool.Strategy = %q, want %q（归一值必须回写）", c.in, cfg.Pool.Strategy, c.want)
+		}
+	}
+}
+
+// 到期积分四档加成的配置契约（2026-12-08 移植自 workbuddy2api）：
+//   - 缺键时用 defaults() 的出厂值 12/8/5/3；
+//   - 显式 0 必须原样保留（= 关闭该档），不能被「<=0 回落默认」救回来——
+//     那正是「改了配置没反应」的最难查形态；
+//   - 负值是手写错误，必须报错。
+func TestDueWeightConfig(t *testing.T) {
+	cfg, err := ParseConfig([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Pool.DueWeight6H != 12 || cfg.Pool.DueWeight1D != 8 ||
+		cfg.Pool.DueWeight3D != 5 || cfg.Pool.DueWeight7D != 3 {
+		t.Fatalf("出厂到期档权重 = %+v，want 12/8/5/3", cfg.Pool)
+	}
+
+	cfg, err = ParseConfig([]byte(`{"pool":{"due_weight_6h":0,"due_weight_1d":0,"due_weight_3d":0,"due_weight_7d":0}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Pool.DueWeight6H != 0 || cfg.Pool.DueWeight1D != 0 || cfg.Pool.DueWeight3D != 0 || cfg.Pool.DueWeight7D != 0 {
+		t.Fatalf("显式 0 应当保留（关闭该档），得到 %+v", cfg.Pool)
+	}
+
+	if _, err := ParseConfig([]byte(`{"pool":{"due_weight_6h":-1}}`)); err == nil {
+		t.Fatal("负的 due_weight_6h 应当报错")
 	}
 }

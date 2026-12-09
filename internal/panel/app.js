@@ -139,6 +139,27 @@
     return Math.round(sec / 86400) + " 天前";
   }
 
+  // fmtDue 把「距到期还有多少秒」渲染成粗粒度文案。
+  // 天数一律向下取整：还剩 38 小时说「1 天后」，宁可报得保守，也不能让
+  // 人以为还有两天结果第二天就被扣掉了。
+  function fmtDue(sec) {
+    if (!(sec > 0)) return "";
+    const h = sec / 3600;
+    if (h < 1) return Math.max(1, Math.round(sec / 60)) + " 分钟后";
+    if (h < 24) return Math.floor(h) + " 小时后";
+    return Math.floor(h / 24) + " 天后";
+  }
+
+  // creditExpireLine 是积分列第三行：最近一批每日积分到期的时间与额度。
+  // 只提每日批次（`expire_points` 由上游账单按批次汇总），拿可用总额去算会报出
+  // 「九千分三天后全没」这种假数——奖励与充值积分不会过期。
+  function creditExpireLine(a) {
+    const now = Math.floor(Date.now() / 1000);
+    if (!a.credit_expire || a.credit_expire <= now) return "";
+    return `<div class="uid" title="每日积分有效期 7 天；上游按先到期先扣（FEFO），实际消耗会先吃掉最早到期的那批">` +
+      `${fmtNum(a.credit_expire_points)} 分 ${fmtDue(a.credit_expire - now)}到期</div>`;
+  }
+
   function esc(s) {
     return String(s === null || s === undefined ? "" : s)
       .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
@@ -461,6 +482,81 @@
   // 现在：首次全量建表；之后签名相同就一个字节都不写，不同才重建那一行；
   // 新 uid 建行、消失的删行、顺序变化用 insertBefore 移动（保留节点身份）。
   // 行内按钮走 tbody 的事件委托 + data-uid，所以重建单行不会丢事件绑定。
+  // 今日积分：主数字是今天真实扣掉的积分（余额差），副数字是净增（签到到账 − 扣分）。
+  //
+  // 为什么不用估算值当主数字：EstimateCredits 按「token × 假设单价（0.5 分/千）」
+  // 算，而 2026-12-07 实测同一天估算 635 分、余额只掉 7 分，差 90 倍；单价至今
+  // 没有证据。余额差是唯一有实证的口径，所以它当主数字，估算只在没有采样时兜底
+  // 并标注「估」。
+  // 今日积分的副行「获 X · 耗 Y」：获得与消耗并列，净增放主行。
+
+  function fmtNet(a) {
+    const v = Math.round(a.today_net || 0);
+    if (!v) return fmtInt(0);
+    return (v > 0 ? "+" : "-") + fmtInt(Math.abs(v));
+  }
+
+  // 消耗的纯文本形态（带「估」标记），给副行用：主行只放净增，避免一格里堆三个数字。
+  // 消耗恒为非负：后端已经把「开盘后收入 - 余额净变化」钳到 0，出现负值只可能是
+  // 旧数据，按 0 显示，免得像以前那样把「净涨」写成「耗 +2,300」。
+  function spentText(a) {
+    const real = a.today_spent_real === true;
+    const v = real ? (a.today_spent || 0) : (a.today_credits || 0);
+    const txt = fmtInt(Math.max(0, v));
+    if (!real) return `${txt}<span class="unit">估</span>`;
+    return txt;
+  }
+
+  function todayCreditTip(a) {
+    const real = a.today_spent_real === true;
+    const spent = real ? (a.today_spent || 0) : (a.today_credits || 0);
+    const income = a.today_income || 0;
+    const parts = [
+      real
+        ? `今天真实消耗 ${fmtInt(spent)}（开盘后到账收入已剥离，只算余额净掉的部分${a.today_spent_from ? `，自 ${a.today_spent_from} 起算` : ""}）`
+        : `今天消耗 ${fmtInt(spent)}（估算：token × 假设单价，尚未取到余额采样）`,
+      `签到/礼包到账 ${fmtInt(income)}`,
+      `净增 ${fmtNet(a)}`,
+      `剩余 ${fmtNum(a.credits)}`,
+    ];
+    if (!real) parts.push("取两次余额（刷新余额/签到）后自动切换成真实值");
+    else if (a.today_spent_from && a.today_spent_from !== "00:00") parts.push("开盘采样不是零点，该时段之前的花费未计入");
+    return parts.join(" · ");
+  }
+
+  // fmtInt 只留整数：积分是整数分，估算值的小数只会让表格难读。
+  function fmtInt(v) {
+    const n = Math.round(v || 0);
+    return n.toLocaleString("zh-CN");
+  }
+
+  // 今日调用口径：优先用折叠重发后的「实际调用数」，历史数据没有指纹
+  // （unique_requests 字段是后加的，重启前的记录里是 0）时退回原始请求数，
+  // 不能显示 0 —— 那会让人以为今天一次都没调。
+  function callCount(a) {
+    const uniq = a.today_unique || 0;
+    if (uniq > 0) return uniq;
+    return a.today_requests || 0;
+  }
+
+  function todayCallTip(a) {
+    const uniq = a.today_unique || 0;
+    const raw = a.today_requests || 0;
+    const rep = a.today_repeats || 0;
+    const parts = [`东八区今天 00:00 起共 ${fmtNum(raw)} 次请求`];
+    if (uniq > 0 && rep > 0) {
+      parts.push(`其中重发 ${fmtNum(rep)} 次已折叠（同 body 10 分钟内重复）`);
+      parts.push(`实际调用 ${fmtNum(uniq)} 次`);
+    } else if (uniq === 0 && raw > 0) {
+      parts.push("尚未积累重发指纹（新记录起生效）");
+    }
+    // 最近一次用「今天」的时间戳：last_used 是跨天统计，某号昨天调过、
+    // 今天一次没调时，用它会显示成「最近 5 小时前」，与列里「今天还没调用」矛盾。
+    const lastTxt = a.today_last_at ? `最近 ${fmtAgo(a.today_last_at)}` : "今天还没调用";
+    parts.push(`累计 ${fmtNum(a.total || 0)} 次 · ${lastTxt}`);
+    return parts.join(" · ");
+  }
+
   function accRowSig(a, maxCred) {
     const st = accountState(a);
     // fmtAgo 的文本随时间变。把「距今多少分钟」做成桶放进签名：
@@ -474,8 +570,18 @@
       a.device_bound || "",
       // 今日调用 / 权重三件套：少了它们，勾了「今日调用」排序或调了权重之后
       // 数据变了但行不重绘（签名是行内容的唯一判据）。
-      a.today_requests || 0, a.weight_manual || 1, a.credit_mult || 1, a.weight || 0,
+      a.today_requests || 0, a.weight_manual || 1, a.credit_due_tier || 0, a.weight || 0,
       a.today_credits || 0, a.today_net || 0,
+      // 真实扣分与到账金额、以及「是否有余额采样」：采样到位后主数字要切换口径。
+      a.today_spent || 0, a.today_spent_real ? 1 : 0, a.today_income || 0,
+      a.today_spent_from || "", a.today_unique || 0, a.today_repeats || 0,
+      // 最近一次调用的时刻：新请求到达时行要重绘（文案是「最近 X 秒前」，
+      // 时间流逝另行由 1 秒 tick 更新 data-ago，不进签名）。
+      a.today_last_at || 0,
+      // 手机号是后补的（user_info 查回来才落盘），不进签名就会一直显示空。
+      a.phone || "",
+      // 备注改了要立刻重绘；到期额度与时刻是余额刷新才变的观察值。
+      a.note || "", a.credit_expire || 0, a.credit_expire_points || 0,
       // 有效期按天进签名：分钟级不起作用，但跨天时「剩 3 天」必须自己变。
       Math.floor((a.expires_at || 0) / 86400000),
       // 排序模式也在签名里：自定义顺序下每行多两个 ↑↓ 按钮，
@@ -510,12 +616,15 @@
     const total = a.total || 0;
     const rate = total ? ((a.success / total) * 100).toFixed(0) + "%" : "-";
     const signed = a.checked_in === todayStr();
-    // 未绑设备的号上游根本不发每日积分：显示「无资格」而不是灰着的「未签」，
-    // 否则用户会一直点签到、一直没反应，误以为是网关坏了。
-    const checkin = signed ? `<span class="tag ok">已签</span>`
-      : a.device_bound === "unbound"
-        ? `<span class="tag warn" title="上游只给已绑定可信设备的账号发每日积分；需在官方客户端登录一次完成绑定">未绑设备</span>`
-        : `<span class="tag">未签</span>`;
+    // 未绑提示统一收在账号列（见 devTag），签到列回到纯签到语义：
+    // 未绑号若今天恰好签过（历史数据、或绑定后又解绑），签到列会显示「已签」，
+    // 未绑这件事就整行都看不出来了——这才是要修的地方。
+    const checkin = signed ? `<span class="tag ok">已签</span>` : `<span class="tag">未签</span>`;
+    // 账号列的未绑提示：放在第一列是因为它决定「这个号有没有资格拿每日积分」，
+    // 比签到状态更该被先看到；用标签而不是纯文字，扫视时不会漏掉。
+    const devTag = a.device_bound === "unbound"
+      ? `<span class="tag warn" title="上游只给已绑定可信设备的账号发每日积分；账号池点「补绑设备」，或到官方客户端登录一次即可绑定">未绑设备</span> `
+      : "";
     // 积分条：剩余 / 池内最高。表达的是「这个号还剩多少额度」的绝对量，
     // 基准取全池最大值、不跟筛选走——否则同一个号切筛选前后百分比会变，
     // 「筛到只剩低分号时显示满格」会被误读成额度健康。
@@ -531,26 +640,37 @@
       `<i></i></button>`);
     actions.push(`<button class="btn mini" data-act="checkin" data-uid="${esc(a.uid)}">签到</button>`);
     actions.push(`<button class="btn mini" data-act="balance" data-uid="${esc(a.uid)}">余额</button>`);
+    // 备注：改一次就写进账号文件（换机器打开面板也还在），显示在账号列第二行。
+    actions.push(`<button class="btn mini" data-act="note" data-uid="${esc(a.uid)}" data-note="${esc(a.note || "")}" title="设置备注（显示在账号列第二行，留空即清除）">备注</button>`);
+    // 登录到客户端：把该号凭证写进官方客户端的登录态文件并重启它。
+    // 这条路的用处是去客户端里点「领取积分」——每日 300 只能在客户端里领
+    // （验证码票据只能由客户端渲染进程内的 SDK 签发，面板复刻不出来）。
+    actions.push(`<button class="btn mini" data-act="login-client" data-uid="${esc(a.uid)}" title="把该账号凭证写进官方客户端并重启客户端（会替换客户端当前登录，原登录态自动备份）">登录客户端</button>`);
     // 测连通：真发一次最小对话走网关同一条上游路径。列表状态来自本地历史，
     // 一个刚导入、从没发过请求的号即使已被吊销也显示正常；user_info 又测不出
     // 「对话域被限流」，只有真的发一次 chat 才能回答「这个模型现在能不能用」。
     const testModel = (state.overview && state.overview.default_model) || "";
     actions.push(`<button class="btn mini" data-act="test" data-uid="${esc(a.uid)}" title="用一次真实对话测模型能否正常调用（默认模型 ${esc(testModel || "未配置")}，会弹窗让你指定模型）">测连通</button>`);
     if (!a.disabled && a.paused) {
+      // 「暂停」按钮已按需求移除，但已暂停的号仍要能恢复：否则那一行没有任何
+      // 入口能把它放回调度，只能去改状态文件。
       actions.push(`<button class="btn mini" data-act="resume" data-uid="${esc(a.uid)}">恢复</button>`);
     } else if (!a.disabled) {
       if (a.cooldown_until > now || a.breaker_until > now) {
         actions.push(`<button class="btn mini" data-act="revive" data-uid="${esc(a.uid)}">解冻</button>`);
       }
-      actions.push(`<button class="btn mini" data-act="pause" data-uid="${esc(a.uid)}">暂停</button>`);
     }
     actions.push(`<button class="btn mini danger" data-act="remove" data-uid="${esc(a.uid)}">移除</button>`);
-    // 权重：手写倍数 × 积分倍率 = 最终权重。展示乘号是因为用户会调手写值，
-    // 只显示乘积会看不出「我设的 3 怎么变成 1.5 了」。
+    // 权重 = (1 + 到期积分档加成 + 闲置补偿) × 手写权重。手写值放小字后缀：
+    // 只显示最终值会看不出「我设的 3 怎么变成 18 了」，只显示手写值又看不出
+    // 到期加成在起作用。到期档位来自后端 credit_due_tier（0 = 未落档）。
     const wm = a.weight_manual || 1;
-    const cm = a.credit_mult || 1;
-    const weightTip = `手写权重 ${wm} × 积分倍率 ${cm} = 最终 ${(a.weight || 0).toFixed(2)}`;
-    const weightCell = `<div class="n" title="${esc(weightTip)}">${wm}×${cm}</div>
+    const dueTier = a.credit_due_tier || 0;
+    const DUE_LABEL = { 6: "6 小时内", 24: "1 天内", 72: "3 天内", 168: "7 天内" };
+    const dueTag = DUE_LABEL[dueTier] || "";
+    const weightTip = `最终权重 ${(a.weight || 0).toFixed(2)} = (1 + 到期加成 + 闲置补偿) × 手写权重 ${wm}`
+      + (dueTag ? `；最近一批积分${dueTag}到期，已按对应档位加成` : "；最近没有临近到期的积分批次");
+    const weightCell = `<div class="n" title="${esc(weightTip)}">${(a.weight || 0).toFixed(2)}<span class="uid muted"> (×${wm})</span></div>
       <button class="btn mini" data-act="weight" data-uid="${esc(a.uid)}" data-weight="${wm}">改权重</button>`;
     // 自定义顺序下才给上移/下移：默认排序里「上移」没有意义（位置由排序决定）。
     if (state.accView.sort === "custom") {
@@ -559,14 +679,22 @@
     }
     // data-label 是手机端「卡片化」用的：≤760px 时表头隐藏、每个 td 前面
     // 用 ::before 打出字段名，否则一屏数字看不出哪列是哪列。
+    // 主行放手机号：昵称撞名时它是唯一能一眼分清是谁的信息；没有手机号才退昵称。
+    // 第二行小字放备注（没设备注就退 uid），所以 uid 不再单独占一行。
+    const nowSec = Math.floor(Date.now() / 1000);
+    const credTitle = `剩余 ${fmtNum(a.credits)}（池内最高 ${fmtNum(maxCred)}）` +
+      (a.credit_expire > nowSec
+        ? `；${fmtNum(a.credit_expire_points)} 分 ${fmtDue(a.credit_expire - nowSec)}到期`
+        : "");
     return `<tr data-uid="${esc(a.uid)}">
       <td class="who" data-label="账号">
-        <div class="acct-name">${esc(a.nickname || a.uid)}</div>
-        <div class="uid">${esc(a.uid)}${a.has_refresh ? "" : " · 无续期令牌"}${a.device_bound === "unbound" ? " · 未绑设备" : ""}</div>
+        <div class="acct-name" title="${esc(a.note ? a.nickname || a.uid : "")}">${esc(a.phone || a.nickname || a.uid)}</div>
+        <div class="uid">${devTag}${esc(a.note || a.uid)}${a.has_refresh ? "" : " · 无续期令牌"}</div>
       </td>
-      <td class="cred-cell" data-label="积分" title="剩余 ${esc(fmtNum(a.credits))}（池内最高 ${esc(fmtNum(maxCred))}）">
+      <td class="cred-cell" data-label="积分" title="${esc(credTitle)}">
         <div class="n">${fmtNum(a.credits)}</div>
         <div class="bar"><i class="${pctCls}" style="width:${pct}%"></i></div>
+        ${creditExpireLine(a)}
       </td>
       <td data-label="签到">${checkin}</td>
       <td data-label="状态" title="${esc(st.tip || "")}"><span class="tag ${st.cls}">${esc(st.text)}</span>
@@ -574,10 +702,14 @@
         ${a.last_error && !(a.cooldown_until > now) ? `<div class="uid" title="${esc(a.last_error)}">${esc(a.last_error.slice(0, 40))}</div>` : ""}
       </td>
       <td class="num" data-label="在途">${a.in_flight || 0}</td>
-      <td class="num" data-label="请求">${fmtNum(total)}<span class="muted"> · ${fmtAgo(a.last_used)}</span></td>
-      <td class="num" data-label="今日" title="${esc(`今日 ${fmtNum(a.today_requests)} 次 · 消耗 ${fmtNum(a.today_credits)} · 入账 ${fmtNum((a.today_credits || 0) + (a.today_net || 0))} · 净增 ${fmtNum(a.today_net)}`)}">
-        ${fmtNum(a.today_requests)}
-        <div class="uid ${a.today_net < 0 ? "bad" : a.today_net > 0 ? "ok" : ""}">${a.today_net > 0 ? "+" : ""}${fmtNum(a.today_net)}</div>
+      <td class="num" data-label="今日调用" title="${esc(todayCallTip(a))}">${fmtNum(callCount(a))}
+        <div class="uid muted" title="${a.today_last_at ? "" : "时间戳从本次升级起记录，历史调用没有这一项"}">${a.today_last_at
+          ? `最近 <span data-ago="${a.today_last_at}">${fmtAgo(a.today_last_at)}</span>`
+          : "最近 —"}</div>
+      </td>
+      <td class="num" data-label="今日积分" title="${esc(todayCreditTip(a))}">
+        <span class="${a.today_net < 0 ? "bad" : a.today_net > 0 ? "ok" : ""}">${fmtNet(a)}</span>
+        <div class="uid muted">获 ${fmtInt(a.today_income || 0)} · 耗 ${spentText(a)}${a.today_spent_from && a.today_spent_from !== "00:00" ? `<span class="unit">自${a.today_spent_from}</span>` : ""}</div>
       </td>
       <td class="num" data-label="权重">${weightCell}</td>
       ${(() => { const ex = fmtExpiry(a.expires_at || 0);
@@ -796,7 +928,22 @@
     });
     box.innerHTML = rows.concat(resultRows).map(([k, v]) =>
       `<div class="kv"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>`).join("") +
-      (o.session ? `<div class="kv"><span class="k">会话粘性</span><span class="v">绑定 ${o.session.bindings || 0} · 命中率 ${((o.session.hit_rate || 0) * 100).toFixed(0)}%</span></div>` : "");
+      sessionStickyRow(o.session);
+  }
+
+  // sessionStickyRow 渲染「绑定 N / 容量 · 命中率 X%」。
+  //
+  // 为什么不直接拼 `/ ${max_bindings}`：max_bindings=0 是「粘性未启用」的零值形态
+  // （Router 未建），渲染成「绑定 0 / 0」会让人以为容量真的配成 0，然后跑去查配置。
+  // 淘汰数只在真的顶穿过上限时出现——常态挂个「已淘汰 0」纯属噪音。
+  function sessionStickyRow(sess) {
+    if (!sess) return "";
+    const cap = Number(sess.max_bindings || 0);
+    const capText = cap > 0 ? ` / ${cap}` : "";
+    const evicted = Number(sess.evicted || 0);
+    const evictText = evicted > 0 ? ` · 已淘汰 ${evicted}` : "";
+    const hits = ((sess.hit_rate || 0) * 100).toFixed(0);
+    return `<div class="kv"><span class="k">会话粘性</span><span class="v">绑定 ${sess.bindings || 0}${capText} · 命中率 ${hits}%${evictText}</span></div>`;
   }
 
   // ---------------------------------------------------------------------
@@ -911,7 +1058,7 @@
     if (d.default_model) meta += `　·　默认模型 ${d.default_model}`;
     $("#models-meta").textContent = meta;
     $("#models-billing").textContent =
-      "计费口径（实测）：每请求最低 2 分；x1 约 0.5 分/千 token，倍率线性缩放。"
+      "计费口径（实测）：每请求最低 1 分（2026-12-08 账单 99 条：96 条就是 1 分）；x1 约 0.5 分/千 token，倍率线性缩放。"
       + "卡片上的单价是按目录倍率推算的估值，实际以积分流水为准。"
       + "　生图：POST /v1/images/generations（模型 raccoon-image-gen，实测不扣分、单张 20-200s，4K 档 136-148s）。"
       + "实测上游生图接口忽略 model 字段：gpt-image-1/2/2.5、dall-e-2/3 只是客户端别名，"
@@ -1009,19 +1156,25 @@
   const CONFIG_SCHEMA = [
     {
       title: "基础",
+      group: "gateway",
       fields: [
         { path: "listen", label: "监听地址", hint: "如 0.0.0.0:7867", restart: true },
         { path: "api_key", label: "API Key", type: "password", hint: "空 = 不鉴权（仅限本机/私网）" },
         { path: "default_model", label: "默认模型", hint: "请求未带 model 时使用" },
         { path: "auth_dir", label: "账号目录", restart: true },
         { path: "state_file", label: "状态文件", restart: true },
+        // 「登录到客户端」要知道客户端在哪。留空时后端从正在运行的客户端进程反查，
+        // 客户端没开着就会提示先填这里——比猜安装目录可靠。
+        { path: "panel.client_path", label: "官方客户端路径", wide: true, hint: "exe 全路径，如 D:\\xiaohuanxiong\\@raccoonoffice-desktop\\商汤小浣熊.exe；留空 = 从运行中的客户端进程自动识别" },
       ],
     },
     {
       title: "账号池",
+      group: "pool",
       fields: [
         { path: "pool.strategy", label: "选号策略", type: "select", options: [
-          ["round_robin", "轮转（默认）"], ["least_in_flight", "最少在途"], ["priority", "优先级"], ["weighted", "加权"],
+          ["round_robin", "轮转（默认）"], ["priority", "优先级"], ["weighted_random", "加权随机"],
+          ["smooth_weighted", "平滑加权轮询"], ["least_inflight", "最少在途"],
         ] },
         { path: "pool.max_in_flight", label: "单号在途上限", type: "number", hint: "上游单号硬上限 5（第 6 个起立即 429，跨模型共享）；别调高" },
         { path: "pool.queue_wait", label: "名额等待", hint: "全部号都满时最多等多久，如 2s；0 = 不等" },
@@ -1029,10 +1182,17 @@
         { path: "pool.breaker_cooldown", label: "熔断冷却", hint: "如 10m" },
         { path: "pool.degrade_threshold", label: "降权阈值", type: "number" },
         { path: "pool.degrade_cooldown", label: "降权冷却", hint: "如 10m" },
+        // 到期积分优先级加权（移植自 workbuddy2api 的四档加成）：命中最紧迫的一档加固定分，
+        // 四档互斥不叠加，0 = 关闭该档。判档窗口固定 6h/24h/72h/168h，与每日积分 7 天有效期一致。
+        { path: "pool.due_weight_6h", label: "到期加成·6 小时内", type: "number", hint: "默认 12；0 = 关闭该档" },
+        { path: "pool.due_weight_1d", label: "到期加成·1 天内", type: "number", hint: "默认 8；0 = 关闭该档" },
+        { path: "pool.due_weight_3d", label: "到期加成·3 天内", type: "number", hint: "默认 5；0 = 关闭该档" },
+        { path: "pool.due_weight_7d", label: "到期加成·7 天内", type: "number", hint: "默认 3；0 = 关闭该档" },
       ],
     },
     {
       title: "冷却",
+      group: "pool",
       fields: [
         { path: "cooldown.plan_credit", label: "额度不足冷却", hint: "如 12h；0 = 到次日 04:00" },
         { path: "cooldown.soft_rate", label: "限流冷却基数", hint: "如 60s，连续触发指数退避" },
@@ -1041,6 +1201,7 @@
     },
     {
       title: "定时任务",
+      group: "ops",
       fields: [
         { path: "schedule.checkin_enabled", label: "开启签到", type: "bool" },
         { path: "schedule.keepalive_enabled", label: "开启保活", type: "bool" },
@@ -1054,22 +1215,28 @@
     },
     {
       title: "会话粘性",
+      group: "pool",
       fields: [
-        { path: "session_sticky.enabled", label: "启用", type: "bool" },
+        { path: "session_sticky.enabled", label: "启用", type: "bool", restart: true },
         { path: "session_sticky.ttl", label: "绑定有效期", restart: true, hint: "如 30m" },
         { path: "session_sticky.gc_interval", label: "清理间隔", restart: true, hint: "如 5m" },
-        { path: "session_sticky.prefix_affinity", label: "前缀也粘性", type: "bool", hint: "同 system 的请求钉在一个号（多号池会退化）" },
+        // 不加 omitIfEmpty：留空下发 0 才是「回到默认 4096」这条意图本身；
+        // 省略这个键会让服务端 merge 保留旧值，等于「清空再保存」不生效。
+        { path: "session_sticky.max_bindings", label: "绑定表容量上限", type: "number", restart: true, hint: "绑定表与前缀表共用的上限；0 = 默认 4096，无上限语义" },
+        { path: "session_sticky.prefix_affinity", label: "前缀也粘性", type: "bool", restart: true, hint: "同 system 的请求钉在一个号（多号池会退化）" },
       ],
     },
     {
       title: "服务",
+      group: "gateway",
       fields: [
         { path: "server.read_timeout", label: "请求读超时", restart: true, hint: "如 300s" },
         { path: "server.min_output_tokens", label: "max_tokens 下限", type: "number", hint: "思考 token 算在额度里，太小会正文回空（实测要 2000+）；负数 = 不抬升" },
       ],
     },
     {
-      title: "上游",
+      title: "上游连接与身份",
+      group: "upstream",
       fields: [
         { path: "upstream.timeout_seconds", label: "短请求超时（秒）", type: "number", restart: true },
         { path: "upstream.header_timeout_seconds", label: "等响应头超时（秒）", type: "number", restart: true },
@@ -1080,6 +1247,12 @@
         { path: "upstream.auth_base", label: "认证基址", restart: true, hint: "空 = 官方" },
         { path: "upstream.points_base", label: "积分基址", restart: true, hint: "空 = 官方" },
         { path: "upstream.origin", label: "站点 Origin", restart: true, hint: "空 = 官方" },
+      ],
+    },
+    {
+      title: "代理出口",
+      group: "upstream",
+      fields: [
         { path: "upstream.proxy.enabled", label: "按账号走代理", type: "bool", hint: "每个账号固定一个出口，避免同 IP 批量查积分被风控" },
         { path: "upstream.proxy.template", label: "代理模板", wide: true, hint: "socks5h://user-{account}:pass@host:port；{account} 换成 uid" },
         { path: "upstream.proxy.scope", label: "代理作用域", type: "select", options: [["points", "points（仅积分域，默认）"], ["account", "account（账号级全量，登录除外）"], ["all", "all（含登录域）"]], hint: "points = 只积分域走代理（推荐）；account = 账号级全量、登录直连；all = 全部走，代价是登录身份变成代理出口 IP" },
@@ -1096,6 +1269,12 @@
         { path: "upstream.reasoning_fallback", label: "正文空时的思考兜底", type: "select", options: [["promote", "promote（思考原文当正文发，默认）"], ["error", "error（直接报错给客户端）"]], hint: "上游偶尔只回思考不回正文；promote 让客户端至少拿到内容，error 让问题显式暴露" },
         // 官方出站形状（Tier A）：对话路径按官方 box-agent 的传输层特征发出。
         // 三个纯热更新键，改完下一个请求就生效——灰度因此不需要重启。
+      ],
+    },
+    {
+      title: "官方出站形状",
+      group: "upstream",
+      fields: [
         { path: "upstream.official_shape", label: "官方出站形状", type: "select", options: [["off", "off（默认，原样发出）"], ["http", "http（对齐官方 26 项头）"], ["full", "full（+ 自写 h1，字节序同官方）"]], hint: "http = 对话路径按官方头集合与值发出；full = 再加自写 HTTP/1.1 传输层，头的大小写与顺序也逐字节对齐；某账号命中 200109 会自动降一级、30 分钟后复位" },
         { path: "upstream.shape_capture", label: "记录出站形状", type: "bool", hint: "把网关实际发出的对话请求头按官方抓包同结构落盘，供 diff_requests.py 比对" },
         { path: "upstream.shape_capture_file", label: "形状落盘路径", wide: true, hint: "默认 ./data/wire/gateway/chat.jsonl" },
@@ -1104,6 +1283,7 @@
     },
     {
       title: "登录与导入",
+      group: "gateway",
       fields: [
         { path: "login.enabled", label: "允许浏览器授权", type: "bool" },
         { path: "login.app_name", label: "授权页客户端名" },
@@ -1113,6 +1293,7 @@
     },
     {
       title: "请求归档",
+      group: "ops",
       fields: [
         { path: "logging.request_archive_enabled", label: "记录请求", type: "bool" },
         { path: "logging.request_retention_days", label: "保留天数", type: "number" },
@@ -1121,7 +1302,8 @@
       ],
     },
     {
-      title: "生图",
+      title: "生图通道",
+      group: "model",
       fields: [
         // 这一组的默认值都在代码里，配置里没有对应键时表单必须显示「默认的样子」，
         // 否则用户什么都没改、一保存就把生图关掉了（undefined 当 false 是最常见的坑）。
@@ -1145,6 +1327,12 @@
         },
         { path: "images.public_base", label: "url 对外基址", restart: true, hint: "线上填 https://你的域名；空 = 按请求 Host 推导" },
         { path: "images.dir", label: "图片落盘目录", restart: true, hint: "空 = state 同目录 images/" },
+      ],
+    },
+    {
+      title: "生图安全与限额",
+      group: "model",
+      fields: [
         {
           path: "images.max_total_mb", label: "图片目录上限（MB）", type: "number", restart: true, omitIfEmpty: true,
           hint: "默认 2048，0 = 不限制。超限按修改时间删最旧的（旧链接会 404）",
@@ -1174,6 +1362,7 @@
     },
     {
       title: "模型映射",
+      group: "model",
       fields: [
         { path: "models.hidden", label: "隐藏模型", type: "lines", wide: true, hint: "每行一个模型 id：不列出、点名也拒绝" },
         { path: "models.include_upstream_hidden", label: "列出上游未展示的模型", type: "bool", defaultTrue: true, restart: true, hint: "上游 visible=false 的模型仍可调用（默认模型就在其中）；关掉则 /v1/models 只列它官网展示的" },
@@ -1188,6 +1377,38 @@
     CONFIG_SCHEMA.forEach((sec) => sec.fields.forEach((f) => { m[f.path] = f; }));
     return m;
   })();
+
+  // normalizeStrategy 把历史策略值归一成规范值（契约 D11）。
+  //
+  // 为什么必须在渲染下拉前做：`<select>` 的选中态靠 `v === value` 匹配 option。
+  // 配置里若还是旧面板写过/服务端归一前的值（least_in_flight、weighted、…），
+  // 一个 option 都匹配不上，浏览器会把选中态回落到首个 option（round_robin）。
+  // 用户只改了别的字段点保存，选号策略就被静默改写——这类「改 A 弄坏 B」
+  // 在面板上完全看不见，只能靠渲染前归一堵住。
+  function normalizeStrategy(v) {
+    const raw = String(v == null ? "" : v).trim();
+    switch (raw.toLowerCase()) {
+      case "weighted":
+      case "random":
+        return "weighted_random";
+      case "least":
+      case "least_in_flight":
+        return "least_inflight";
+      case "smooth":
+      case "swrr":
+        return "smooth_weighted";
+      default:
+        // 已规范的值（含空串）原样返回：空串让 select 落到默认首项是正确的语义。
+        return raw;
+    }
+  }
+
+  // configFieldValue 给某个字段算出「渲染用的值」，只对需要归一的字段动手。
+  function configFieldValue(f, cfg) {
+    const v = getPath(cfg, f.path);
+    if (f.path === "pool.strategy") return normalizeStrategy(v);
+    return v;
+  }
 
   function getPath(obj, path) {
     return path.split(".").reduce((o, k) => (o == null ? undefined : o[k]), obj);
@@ -1242,13 +1463,82 @@
     return `<div class="cfg-row${wide}">${label}<input type="${f.type === "password" ? "password" : "text"}" id="${id}" data-path="${f.path}" data-type="text" value="${value == null ? "" : esc(String(value))}">${hint}</div>`;
   }
 
+  // 配置页按功能分块：十几节平铺时「上游」二十多项一坨，翻起来很费劲。
+  // 每节在 CONFIG_SCHEMA 上带 group，这里只定义组的顺序与文案（没登记的节兜底 gateway）。
+  const CFG_GROUPS = [
+    { id: "gateway", title: "服务与访问", desc: "监听地址、鉴权、读超时、浏览器授权与导入目录" },
+    { id: "pool", title: "账号池与调度", desc: "选号策略、在途上限、熔断与降权、冷却、会话粘性" },
+    { id: "upstream", title: "上游与出站", desc: "上游地址与超时、出站身份、代理出口、官方出站形状" },
+    { id: "model", title: "模型与生图", desc: "默认模型与别名、生图通道与限额" },
+    { id: "ops", title: "定时任务与归档", desc: "签到 / 保活 / 刷余额、请求归档" },
+  ];
+
+  // 折叠状态按组记进 localStorage：字段多是常态，收起暂时不看的大块比滚动更省事。
+  function cfgCollapsedGroups() {
+    try {
+      const v = JSON.parse(localStorage.getItem("xhx.cfg.groups") || "[]");
+      return Array.isArray(v) ? v : [];
+    } catch (e) { return []; }
+  }
+  function saveCfgCollapsed(list) {
+    try { localStorage.setItem("xhx.cfg.groups", JSON.stringify(list)); } catch (e) { /* 隐私模式下存不了，忽略 */ }
+  }
+
+  // 覆盖式 onclick：renderConfigForm 会反复重绘，addEventListener 会越绑越多。
+  function bindConfigNav() {
+    const form = $("#config-form");
+    if (!form) return;
+    form.onclick = (ev) => {
+      const chip = ev.target.closest("[data-goto]");
+      if (chip) {
+        const id = chip.dataset.goto;
+        const grp = $("#cfg-group-" + id);
+        if (!grp) return;
+        grp.classList.remove("collapsed");
+        saveCfgCollapsed(cfgCollapsedGroups().filter((x) => x !== id));
+        grp.scrollIntoView({ behavior: "smooth", block: "start" });
+        grp.classList.add("cfg-flash");
+        setTimeout(() => grp.classList.remove("cfg-flash"), 1200);
+        return;
+      }
+      const head = ev.target.closest("[data-group-toggle]");
+      if (!head) return;
+      const id = head.dataset.groupToggle;
+      const grp = $("#cfg-group-" + id);
+      if (!grp) return;
+      const collapsed = grp.classList.toggle("collapsed");
+      const list = cfgCollapsedGroups().filter((x) => x !== id);
+      if (collapsed) list.push(id);
+      saveCfgCollapsed(list);
+    };
+  }
+
   function renderConfigForm() {
     const cfg = (state.config && state.config.config) || {};
-    $("#config-form").innerHTML = CONFIG_SCHEMA.map((sec) => `
-      <div class="cfg-section">
-        <h3>${esc(sec.title)}</h3>
-        <div class="cfg-grid">${sec.fields.map((f) => fieldHTML(f, getPath(cfg, f.path))).join("")}</div>
-      </div>`).join("");
+    const collapsed = cfgCollapsedGroups();
+    const grouped = CFG_GROUPS
+      .map((g) => ({ group: g, sections: CONFIG_SCHEMA.filter((s) => (s.group || "gateway") === g.id) }))
+      .filter((x) => x.sections.length > 0);
+    const nav = `<nav class="cfg-nav">${grouped.map((x) =>
+      `<button type="button" class="cfg-chip" data-goto="${x.group.id}">${esc(x.group.title)}</button>`).join("")}</nav>`;
+    const body = grouped.map(({ group, sections }) => {
+      const count = sections.reduce((n, s) => n + s.fields.length, 0);
+      const isCollapsed = collapsed.indexOf(group.id) >= 0;
+      const inner = sections.map((sec) => `
+          <div class="cfg-section">
+            <h4>${esc(sec.title)}</h4>
+            <div class="cfg-grid">${sec.fields.map((f) => fieldHTML(f, configFieldValue(f, cfg))).join("")}</div>
+          </div>`).join("");
+      return `<section class="cfg-group${isCollapsed ? " collapsed" : ""}" id="cfg-group-${group.id}">
+        <header class="cfg-group-head" data-group-toggle="${group.id}">
+          <div class="cfg-group-title"><h3>${esc(group.title)}</h3><span class="cfg-group-desc">${esc(group.desc || "")}</span></div>
+          <span class="cfg-group-meta"><span class="cfg-count">${count} 项</span><span class="cfg-caret">▾</span></span>
+        </header>
+        <div class="cfg-group-body">${inner}</div>
+      </section>`;
+    }).join("");
+    $("#config-form").innerHTML = nav + body;
+    bindConfigNav();
   }
 
   // collectConfigForm 只收集表单里出现的键——服务端会 merge，没列出来的保持原样。
@@ -1452,39 +1742,8 @@
       </tr>`;
     }).join("") : `<tr><td colspan="6" class="muted" style="padding:18px;text-align:center">暂无数据</td></tr>`;
 
-    // 权重计划（阈值可调）：展示当前档位与阈值，改阈值走 PUT。
-    const w = (state.daily && state.daily.weights) || null;
-    const box = $("#usage-weight-plan");
-    if (box) {
-      if (!w) {
-        box.innerHTML = "";
-      } else {
-        const p = w.plan || {};
-        const tier = w.tier || {};
-        box.innerHTML = `
-          <div class="kv"><span class="k">积分权重</span><span class="v">${p.enabled ? "已启用" : "已关闭"}</span></div>
-          <div class="kv"><span class="k">净增阈值</span><span class="v">${fmtNum(p.plus_from)}</span></div>
-          <div class="kv"><span class="k">≥ 阈值</span><span class="v">×${fmtNum(tier.plus)}</span></div>
-          <div class="kv"><span class="k">&lt; 阈值</span><span class="v">×${fmtNum(tier.minus)}</span></div>
-          <div class="kv"><span class="k">操作</span><span class="v"><button class="btn mini" id="btn-weight-plan" type="button">改阈值</button></span></div>`;
-        const btn = $("#btn-weight-plan");
-        if (btn) {
-          btn.addEventListener("click", async () => {
-            const raw = prompt("净增积分阈值（净增 ≥ 它按 ×2 加权，低于按 ×0.5）", String(p.plus_from));
-            if (raw === null) return;
-            const v = Number(raw);
-            if (!isFinite(v) || v < 0) return toast("阈值必须是非负数字", "bad");
-            try {
-              await api("/panel/api/accounts/weight-plan", { method: "PUT", body: { plus_from: v } });
-              toast("阈值已更新", "ok");
-              await loadUsage();
-            } catch (e) {
-              if (e.message !== "unauthorized") toast(e.message, "bad");
-            }
-          });
-        }
-      }
-    }
+    // 权重计划已移除：选号不再按「今日净增积分」加权（2026-12-08 起改为
+    // 到期积分紧迫度加成，见 pool.due_weight_*），面板上不再有可调阈值。
   }
 
   // ---------------------------------------------------------------------
@@ -1688,6 +1947,33 @@
       } else if (act === "balance") {
         const r = await api(`/panel/api/accounts/${encodeURIComponent(uid)}/balance`, { method: "POST" });
         toast(`余额 ${fmtNum(r.remain)} 分（每日 ${fmtNum(r.daily)} / 奖励 ${fmtNum(r.reward)}）`, "ok");
+      } else if (act === "note") {
+        // 备注走 prompt 而不是行内编辑：它一天改不了几次，行内输入框会长期
+        // 占着第二行的位置，还容易被误触。
+        const cur = btn.getAttribute("data-note") || "";
+        const note = prompt(`给 ${uid} 设置备注（最多 40 字，留空清除）`, cur);
+        if (note === null) return; // 取消
+        await api(`/panel/api/accounts/${encodeURIComponent(uid)}/note`, {
+          method: "POST",
+          body: { note: note.trim() },
+        });
+        await loadOverview();
+        toast(note.trim() ? "备注已保存" : "备注已清除", "ok");
+      } else if (act === "login-client") {
+        // 会挤掉客户端当前登录，必须先确认：这是唯一会动客户端状态的按钮。
+        const who = a.phone || a.nickname || uid;
+        if (!confirm(`把 ${who} 的凭证写进官方客户端并重启客户端？\n\n` +
+          `· 客户端当前登录会被替换（原 auth.json 会备份）\n` +
+          `· 客户端会重启一次，约 10 秒后可用\n` +
+          `· 切换后可在客户端里点「领取积分」领当日 300`)) return;
+        toast("正在推送凭证并重启客户端…", "warn");
+        const r = await api(`/panel/api/accounts/${encodeURIComponent(uid)}/login-client`, { method: "POST" });
+        toast(`已推送 ${who}${r.killed ? `（关闭了 ${r.killed} 个客户端进程）` : ""}${r.note ? " · " + r.note : ""}`, r.restarted === false ? "warn" : "ok");
+      } else if (act === "profile") {
+        const r = await api(`/panel/api/accounts/${encodeURIComponent(uid)}/profile`, { method: "POST" });
+        // 手机号补齐后签名会变，重拉一次 overview 让行自己重绘。
+        await loadOverview();
+        toast(r.phone ? `资料已刷新：手机号 ${r.phone}` : "资料已刷新（上游没给手机号）", "ok");
       } else if (act === "test") {
         // 让用户指定模型：同一个号可能对某个模型可用、对另一个被限流；
         // 留空就用面板默认模型，并记住上次输入（下次点开就是它）。
@@ -1760,7 +2046,12 @@
           return;
         }
         const r = await api(`/panel/api/${action}`, { method: "POST" });
-        toast(`完成：成功 ${r.ok || 0} / 跳过 ${r.skipped || 0} / 失败 ${r.failed || 0}`, r.failed ? "warn" : "ok");
+        // 保活跳过的两种原因必须分开说：没有续期凭证 = 到期即作废（要重新登录），
+        // 不在 6 小时窗口内 = 健康。只报「跳过 N」会让人以为账号出了毛病。
+        const noRefresh = action === "keepalive_all" ? (r.no_refresh || 0) : 0;
+        const extra = noRefresh ? `（其中 ${noRefresh} 个没有续期凭证，到期需重新登录）` : "";
+        toast(`完成：成功 ${r.ok || 0} / 跳过 ${r.skipped || 0} / 失败 ${r.failed || 0}${extra}`, r.failed || noRefresh ? "warn" : "ok");
+        if (noRefresh && r.details && r.details.length) console.warn("保活跳过详情:", r.details);
         await loadOverview();
       } catch (e) {
         if (e.message !== "unauthorized") toast(e.message, "bad");
@@ -2366,6 +2657,15 @@
       loadOverview().catch(() => {});
     }
   }, 10000);
+
+  // 「最近 12 秒前」这类相对时间要自己走：行签名不含时间流逝，只靠 10 秒整表
+  // 重绘会把文案冻在上一次渲染的时刻。这里只改文本，不动行结构。
+  setInterval(() => {
+    document.querySelectorAll("[data-ago]").forEach((el) => {
+      const ts = Number(el.getAttribute("data-ago")) || 0;
+      if (ts > 0) el.textContent = fmtAgo(ts);
+    });
+  }, 1000);
 
   // ---------------------------------------------------------------------
   // 启动

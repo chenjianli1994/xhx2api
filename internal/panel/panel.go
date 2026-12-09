@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/rsfree/xhx2api/internal/auth"
-	"github.com/rsfree/xhx2api/internal/creditweight"
 	"github.com/rsfree/xhx2api/internal/livecfg"
 	"github.com/rsfree/xhx2api/internal/pool"
 	"github.com/rsfree/xhx2api/internal/reqlog"
@@ -66,6 +65,10 @@ type Config struct {
 	AppName string
 	// ClientDirs 是额外要扫描的客户端凭证路径/目录（config.import.client_dirs）。
 	ClientDirs []string
+	// ClientPath 是官方客户端可执行文件全路径（config.panel.client_path）。
+	// 留空时「登录到客户端」会从正在运行的客户端进程反查，适合本机部署；
+	// 客户端不在跑又没配路径时，接口会明确提示去配置页填。
+	ClientPath string
 	// DefaultModel 用于模型页标「默认」；Aliases 展开成卡片上的别名标签。
 	// 少了这两个，模型页看起来完整、实际上说不清「我该填哪个名字」。
 	DefaultModel string
@@ -77,8 +80,8 @@ type Config struct {
 	// DataDir 是面板自身状态（账号显示顺序、权重计划）的落盘目录。
 	// 空 = 不持久化（只在本进程内生效），用于测试与只读部署。
 	DataDir string
-	// Credit 是积分净增 → 权重倍率的计算源（nil 时权重按 1 处理）。
-	Credit *creditweight.Feed
+	// Credit 已移除：选号不再按「今日积分净增」加权（2026-12-08 改为到期积分
+	// 紧迫度加成，见 internal/pool 的 weightOf）。
 }
 
 // Panel 是面板 handler（挂载在 /panel/ 前缀，本包路由带全前缀）。
@@ -145,8 +148,6 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/accounts/order/move", p.withAuth(p.accountsOrderMove))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/weight", p.withAuth(p.accountWeight))
 	p.mux.HandleFunc("GET /panel/api/accounts/weights", p.withAuth(p.accountsWeights))
-	p.mux.HandleFunc("GET /panel/api/accounts/weight-plan", p.withAuth(p.weightPlanGet))
-	p.mux.HandleFunc("PUT /panel/api/accounts/weight-plan", p.withAuth(p.weightPlanSet))
 	p.mux.HandleFunc("GET /panel/api/accounts/daily", p.withAuth(p.accountsDaily))
 	p.mux.HandleFunc("POST /panel/api/accounts/import", p.withAuth(p.importAccount))
 	p.mux.HandleFunc("GET /panel/api/accounts/scan", p.withAuth(p.scanClient))
@@ -162,6 +163,9 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.withAuth(p.accountRemove))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/priority", p.withAuth(p.accountPriority))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/checkin", p.withAuth(p.accountCheckin))
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/profile", p.withAuth(p.accountProfile))
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/note", p.withAuth(p.accountNote))
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/login-client", p.withAuth(p.accountLoginClient))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/bind-device", p.withAuth(p.accountBindDevice))
 	p.mux.HandleFunc("POST /panel/api/accounts/bind-device-all", p.withAuth(p.accountsBindDeviceAll))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/balance", p.withAuth(p.accountBalance))
@@ -878,6 +882,80 @@ func (p *Panel) accountBindDevice(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"uid": uid, "device_id": deviceID, "device_bound": a.DeviceBound, "note": note,
 	})
+}
+
+// accountProfile 刷新单个账号的上游资料（user_info）：手机号、注册时间、可信设备状态。
+//
+// 为什么不放进 overview 一起查：那是「每行一次上游请求」，几十个号同时刷新
+// 等于自造流量风暴，而 user_info 走账号出口，失败还会把好号推进冷却。
+// 手机号只用于「同名账号分不清」这一个场景，按需点一下足够。
+func (p *Panel) accountProfile(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	a := p.cfg.Pool.AuthByUID(uid)
+	if a == nil {
+		writeErr(w, http.StatusNotFound, "账号不存在")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	prof, err := p.cfg.Upstream.UserProfile(ctx, a)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	a.Apply(func(d *auth.Data) {
+		if prof.Phone != "" {
+			d.Phone = prof.Phone
+		}
+		if !prof.CreatedAt.IsZero() {
+			d.RegisterAt = prof.CreatedAt.Format(time.RFC3339)
+		}
+		if prof.DeviceState != "" {
+			d.DeviceBound = prof.DeviceState
+		}
+		d.DeviceCheckedAt = time.Now().Format(time.RFC3339)
+	})
+	if serr := a.SaveAtomic(); serr != nil {
+		log.Printf("WARN: 账号 %s 刷新资料后落盘失败: %v", uid, serr)
+	}
+	out := map[string]any{"uid": uid, "phone": prof.Phone, "device_bound": prof.DeviceState}
+	if !prof.CreatedAt.IsZero() {
+		out["register_at"] = prof.CreatedAt.Format(time.RFC3339)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// accountNote 设置人工备注（空串等于清除）。
+//
+// 上限 40 个字是有意的：它要挤在账号列第二行的位置里，长了会把「未绑设备」
+// 这类状态标记挤出行外，反而看不出要的信息。超过就报错而不是截断——
+// 静默截断会让人以为存进去的是自己写的那整句。
+func (p *Panel) accountNote(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	a := p.cfg.Pool.AuthByUID(uid)
+	if a == nil {
+		writeErr(w, http.StatusNotFound, "账号不存在")
+		return
+	}
+	var payload struct {
+		Note string `json:"note"`
+	}
+	if err := decodeJSON(r, &payload); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	note := strings.TrimSpace(payload.Note)
+	if len([]rune(note)) > 40 {
+		writeErr(w, http.StatusBadRequest, "备注最多 40 个字")
+		return
+	}
+	a.Apply(func(d *auth.Data) { d.Note = note })
+	if serr := a.SaveAtomic(); serr != nil {
+		// 备注只在内存里生效等于「重启就丢」，不如直接报错让用户重试。
+		writeErr(w, http.StatusBadGateway, "备注落盘失败: "+serr.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"uid": uid, "note": note})
 }
 
 // accountsBindDeviceAll 给所有「还没有可信设备」的账号补绑。

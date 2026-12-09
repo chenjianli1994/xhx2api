@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/rsfree/xhx2api/internal/creditweight"
 	"github.com/rsfree/xhx2api/internal/pool"
 	"github.com/rsfree/xhx2api/internal/usage"
 )
@@ -27,6 +26,28 @@ type accountView struct {
 	TodayRequests int64   `json:"today_requests"`
 	TodayCredits  float64 `json:"today_credits"`
 	TodayNet      float64 `json:"today_net"`
+	// TodaySpent 是今天**真实消耗**（恒为正值）；TodaySpentReal=false 表示还没有
+	// 余额采样，前端要把它标成「估」并退回 TodayCredits。TodayIncome 是签到/礼包
+	// 实际到账。TodayNet 是当天余额净增值（= TodayIncome - TodaySpent，有采样时
+	// 直接取余额差）。
+	TodaySpent     float64 `json:"today_spent"`
+	TodaySpentReal bool    `json:"today_spent_real"`
+	TodayIncome    float64 `json:"today_income"`
+	// TodaySpentFrom 是余额开盘采样的时刻（HH:MM）。不是 00:00 时要告诉用户
+	// 「这个消耗统计从几点起算」，否则会把半天前的消耗当成不存在。
+	TodaySpentFrom string `json:"today_spent_from,omitempty"`
+	// TodayUnique 是折叠重发后的「真正调用」次数，TodayRepeats 是被折叠掉的重发数。
+	TodayUnique  int64 `json:"today_unique"`
+	TodayRepeats int64 `json:"today_repeats"`
+	// TodayLastAt 是当天最后一次调用的时刻（unix 秒，0 = 今天还没调过）。
+	// 面板要显示「12 秒前 / 3 分钟前」，所以给时间戳而不是格式化字符串：
+	// 相对时间由前端按当前时刻现算，页面放着不动也能自己走。
+	TodayLastAt int64 `json:"today_last_at"`
+	// Phone 是完整手机号（明文）。用户明确要求不脱敏：昵称撞名时它是唯一
+	// 一眼能分清是哪个号的信息。只随 overview 下发，不写日志、不入库。
+	Phone string `json:"phone,omitempty"`
+	// Note 是人工备注。为空时前端显示 uid（否则一行只剩手机号，老号没号就没标识）。
+	Note string `json:"note,omitempty"`
 }
 
 // accountViews 把池条目按显示顺序排好并叠加今日用量。
@@ -42,7 +63,26 @@ func (p *Panel) accountViews(entries []pool.Entry) []accountView {
 		if d, ok := today[e.UID]; ok {
 			v.TodayRequests = int64(d.Requests)
 			v.TodayCredits = usage.Round2(d.Credits)
-			v.TodayNet = usage.Round2(d.Net())
+			v.TodayIncome = usage.Round2(d.Income)
+			// 真实消耗 = 开盘后到账的收入 - 同时段余额净变化；无采样退回估算值。
+			v.TodaySpent, v.TodaySpentReal = d.SpendReal()
+			if v.TodaySpentReal && !d.BalanceOpenAt.IsZero() {
+				v.TodaySpentFrom = d.BalanceOpenAt.Format("15:04")
+			}
+			// 净增值取余额差（有采样时最准）；无采样才用「收入 - 估算消耗」。
+			v.TodayNet = d.NetChange()
+			v.TodayUnique = d.UniqueRequests
+			v.TodayRepeats = d.Repeats
+			if !d.LastAt.IsZero() {
+				v.TodayLastAt = d.LastAt.Unix()
+			}
+		}
+		if e.UID != "" {
+			if a := p.cfg.Pool.AuthByUID(e.UID); a != nil {
+				// 手机号与备注都随会话快照下发：面板不为它们单独请求一次。
+				snap := a.Snapshot()
+				v.Phone, v.Note = snap.Phone, snap.Note
+			}
 		}
 		out = append(out, v)
 	}
@@ -78,54 +118,6 @@ func (p *Panel) accountsWeights(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, p.cfg.Pool.List())
 }
 
-// weightPlanGet 读权重计划。
-func (p *Panel) weightPlanGet(w http.ResponseWriter, r *http.Request) {
-	if p.cfg.Credit == nil {
-		writeJSON(w, http.StatusOK, creditweight.DefaultPlan())
-		return
-	}
-	writeJSON(w, http.StatusOK, p.cfg.Credit.Plan())
-}
-
-// weightPlanSet 改权重计划（enabled / plus_from）。
-func (p *Panel) weightPlanSet(w http.ResponseWriter, r *http.Request) {
-	if p.cfg.Credit == nil {
-		writeErr(w, http.StatusNotImplemented, "权重计划未启用")
-		return
-	}
-	var payload struct {
-		Enabled  *bool    `json:"enabled"`
-		PlusFrom *float64 `json:"plus_from"`
-	}
-	if err := decodeJSON(r, &payload); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	plan := p.cfg.Credit.Plan()
-	if payload.Enabled != nil {
-		plan.Enabled = *payload.Enabled
-	}
-	if payload.PlusFrom != nil {
-		// 阈值越界直接拒。Normalize 的兜底是「回落 5 并关闭计划」——
-		// 那是为读坏文件准备的，不是为接用户输入：把用户的输入静默改成
-		// 「关掉功能」，现象会是「改了阈值，倍率全变 1」。
-		if *payload.PlusFrom < 0 || *payload.PlusFrom > 1e6 {
-			writeErr(w, http.StatusBadRequest, "阈值必须在 0 到 1000000 之间")
-			return
-		}
-		plan.PlusFrom = *payload.PlusFrom
-	}
-	if err := p.cfg.Credit.SetPlan(plan); err != nil {
-		writeErr(w, http.StatusInternalServerError, "保存权重计划失败: "+err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, p.cfg.Credit.Plan())
-}
-
-// accountsDaily 返回最近 N 天的每日积分与调用（默认 14 天）。
-//
-// 参数 days 走 query：面板上「近 7 天 / 近 30 天」只是换个数字，
-// 不必为每个跨度开一个端点。
 func (p *Panel) accountsDaily(w http.ResponseWriter, r *http.Request) {
 	days := 14
 	if v := r.URL.Query().Get("days"); v != "" {
@@ -141,9 +133,6 @@ func (p *Panel) accountsDaily(w http.ResponseWriter, r *http.Request) {
 		daily = p.cfg.Usage.AccountDays(days)
 	}
 	payload["daily"] = daily
-	if p.cfg.Credit != nil {
-		payload["weights"] = p.cfg.Credit.Snapshot()
-	}
 	writeJSON(w, http.StatusOK, payload)
 }
 

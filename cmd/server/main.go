@@ -36,7 +36,6 @@ import (
 	"github.com/rsfree/xhx2api/internal/server"
 	"github.com/rsfree/xhx2api/internal/session"
 	"github.com/rsfree/xhx2api/internal/upstream"
-	"github.com/rsfree/xhx2api/internal/creditweight"
 	"github.com/rsfree/xhx2api/internal/usage"
 	"github.com/rsfree/xhx2api/internal/version"
 )
@@ -104,8 +103,12 @@ func main() {
 	}
 
 	// 账号池。
+	//
+	// 策略不裸转换：面板历史值（least_in_flight / weighted / smooth …）在池里
+	// 没有对应常量，裸转换会得到一个池不认识的策略、静默走默认分支。统一走
+	// 装配期归一助手，顺带把归一后的规范值写回 cfg，使 /status 与池口径一致。
 	p := pool.New(pool.Config{
-		Strategy:      pool.Strategy(cfg.Pool.Strategy),
+		Strategy:      normalizeConfiguredStrategy(cfg),
 		MaxInFlight:   cfg.Pool.MaxInFlight,
 		BreakerThresh: cfg.Pool.BreakerThreshold,
 		BreakerCool:   cfg.breakerCooldown,
@@ -117,6 +120,10 @@ func main() {
 		PlanCool:      cfg.planCreditDur,
 		IdleWeightPer: time.Duration(float64(time.Hour) / cfg.Pool.IdleWeightPerHour),
 		IdleWeightMax: cfg.Pool.IdleWeightMax,
+		DueWeight6H:   cfg.Pool.DueWeight6H,
+		DueWeight1D:   cfg.Pool.DueWeight1D,
+		DueWeight3D:   cfg.Pool.DueWeight3D,
+		DueWeight7D:   cfg.Pool.DueWeight7D,
 		StateFile:     cfg.StateFile,
 	})
 	// 先同步目录再恢复状态：恢复时按 uid 找账号，账号不在池里的状态会被丢弃。
@@ -150,7 +157,11 @@ func main() {
 	// 会话粘性。
 	var sessRouter *session.Router
 	if cfg.SessionSticky.Enabled {
-		sessRouter = session.New(session.Config{TTL: cfg.sessionTTL, GCInterval: cfg.sessionGC})
+		// MaxBindings 是绑定表与前缀表共用的容量上限；0 交给 session 层回落默认值。
+		sessRouter = session.New(session.Config{
+			TTL: cfg.sessionTTL, GCInterval: cfg.sessionGC,
+			MaxBindings: cfg.SessionSticky.MaxBindings,
+		})
 		defer sessRouter.Close()
 	}
 
@@ -201,17 +212,14 @@ func main() {
 	// 余额上涨记成当日入账（面板「今日积分」用）。
 	sch.SetCreditHook(rec)
 
-	// 积分权重：把「今日净增积分」折成选号倍率，计划落盘在 usage.json 旁边。
 	dataDir := filepath.Dir(usagePath)
-	credit := creditweight.NewFeed(filepath.Join(dataDir, "credit-weight-plan.json"), rec)
-	p.SetCreditMultiplier(credit.Multiplier)
 
 	// 面板。
 	panelStarted := time.Now()
 	pn := panel.New(panel.Config{
 		Pool: p, Upstream: up, Scheduler: sch,
 		AuthDir: cfg.AuthDir, APIKey: cfg.APIKey, Live: live, Version: version.String(),
-		DataDir: dataDir, Credit: credit,
+		DataDir: dataDir,
 		ConfigPath: *cfgPath,
 		LoadConfig: func() (any, error) {
 			cur, err := Load(*cfgPath)
@@ -242,6 +250,7 @@ func main() {
 		CallbackBase: resolveCallbackBase(cfg),
 		AppName:      cfg.Login.AppName,
 		ClientDirs:   cfg.Import.ClientDirs,
+		ClientPath:   cfg.Panel.ClientPath,
 		DefaultModel: cfg.DefaultModel, Aliases: cfg.Aliases,
 		Logs:      panel.NewRing(500),
 		StartedAt: panelStarted,
@@ -346,10 +355,9 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 		Aliases: c.Aliases, DefaultModel: c.DefaultModel,
 		ImageAliases: c.Images.Aliases,
 	})
-	strategy, err := pool.ParseStrategy(c.Pool.Strategy)
-	if err != nil {
-		strategy = pool.StrategyRoundRobin
-	}
+	// 热更新也走同一套归一：这里以前自写 ParseStrategy + 回落，等于把「哪种值
+	// 算合法」定义了两遍；助手内部已含 WARN 与回写，重复实现只会让两条路径漂移。
+	strategy := normalizeConfiguredStrategy(c)
 	p.Configure(func(pc *pool.Config) {
 		pc.Strategy = strategy
 		pc.MaxInFlight = c.Pool.MaxInFlight
@@ -363,6 +371,10 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 		pc.PlanCool = c.planCreditDur
 		pc.IdleWeightPer = time.Duration(float64(time.Hour) / c.Pool.IdleWeightPerHour)
 		pc.IdleWeightMax = c.Pool.IdleWeightMax
+		pc.DueWeight6H = c.Pool.DueWeight6H
+		pc.DueWeight1D = c.Pool.DueWeight1D
+		pc.DueWeight3D = c.Pool.DueWeight3D
+		pc.DueWeight7D = c.Pool.DueWeight7D
 	})
 	up.SetIdentity(c.Upstream.UserAgent, c.Upstream.ClientVersion)
 	up.SetProxy(proxyConfigOf(c))

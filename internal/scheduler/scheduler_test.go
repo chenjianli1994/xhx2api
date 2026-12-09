@@ -124,6 +124,31 @@ func newScheduler(t *testing.T, up *upstream.Client, uids ...string) (*Scheduler
 	return New(p, up, Config{}), p
 }
 
+// 保活跳过的两种原因必须分清：没有续期凭证（到期即作废）vs 不在 6 小时窗口内
+// （健康）。2026-12-08 用户报「两个号都被跳过」正是这两类的混合：一个号裸 token
+// 导入没有 refresh_token，另一个 30 天后才到期。
+func TestKeepaliveDistinguishesNoRefreshToken(t *testing.T) {
+	s, p := newScheduler(t, upstream.New(), "3001", "3002")
+	// 3002 补一张 refresh_token：它属于「有票、但还不需要续」。
+	if a := p.AuthByUID("3002"); a != nil {
+		a.Apply(func(d *auth.Data) { d.RefreshToken = "rt-3002" })
+	}
+
+	res := s.KeepaliveAll(context.Background())
+	if res.Skipped != 2 {
+		t.Fatalf("两个号都该计入跳过（一个无票、一个未到窗口），实得 skipped=%d", res.Skipped)
+	}
+	if res.NoRefresh != 1 {
+		t.Fatalf("no_refresh = %d，应只有 3001 没有 refresh_token", res.NoRefresh)
+	}
+	if len(res.Details) != 1 || !strings.Contains(res.Details[0], "3001") {
+		t.Fatalf("跳过原因应点名 3001 并说明要重新登录，实得 %v", res.Details)
+	}
+	if res.Failed != 0 || res.OK != 0 {
+		t.Fatalf("无票号不该产生续期请求：ok=%d failed=%d", res.OK, res.Failed)
+	}
+}
+
 // 今天注册的号：bills 里还没有 daily_grant 是正常的，必须报 pending 而不是 ineligible。
 func TestCheckinTodayRegisteredIsPending(t *testing.T) {
 	now := time.Now().In(shanghai())

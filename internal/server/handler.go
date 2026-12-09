@@ -14,6 +14,8 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -286,6 +288,10 @@ type requestTrace struct {
 	total      int64
 	clientIP   string
 	userAgent  string
+	// bodyFP 是最终外发 body 的指纹（前 8 字节 sha256 的 hex）。
+	// 面板「今日调用」用它把「同一条消息被客户端重发 N 次」折叠出来，
+	// 否则一次失败的重试就把计数放大 5 倍，看起来像统计错了。
+	bodyFP string
 	// c2pa 是生图响应的 C2PA 签名者，只有 images 协议会填（见 images_url.go）。
 	c2pa string
 }
@@ -748,6 +754,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 思考 token 算在 max_tokens 里，小额度会让正文回空——统一抬到下限。
 	body = liftMaxTokens(body, h.cfg.MinOutputTokens)
 	body = upstream.PrepareBody(body)
+	if tr != nil && len(body) > 0 {
+		sum := sha256.Sum256(body)
+		tr.bodyFP = hex.EncodeToString(sum[:8])
+	}
 
 	// 会话键：显式 id 优先，其次消息前缀指纹。
 	sessionKey, prefix := session.Key(r.Header.Get, body)
@@ -1123,6 +1133,7 @@ func (h *Handler) recordUsage(tr *requestTrace, model string, stream bool,
 		ev.UID, ev.Account, ev.Protocol = tr.uid, tr.account, tr.protocol
 		ev.TTFBMS = tr.ttfbMS
 		ev.Attempts = tr.attempts
+		ev.FP = tr.bodyFP
 	}
 	// 扣费估算是「事后记账」：上游不一定回计费字段，所以模型倍率来自目录
 	// （Credits 形如 x1 / x0.75 / x0），tokens 来自响应。倍率未知按 x1。

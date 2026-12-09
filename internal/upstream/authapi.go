@@ -360,6 +360,10 @@ func (c *Client) finishLogin(ctx context.Context, account *auth.Auth) (*auth.Aut
 		if !prof.CreatedAt.IsZero() {
 			account.RegisterAt = prof.CreatedAt.Format(time.RFC3339)
 		}
+		// 手机号只在 user_info 里有：登录时顺手存下来，面板才能区分同名账号。
+		if prof.Phone != "" {
+			account.Phone = prof.Phone
+		}
 		needBind = !prof.DeviceBound
 	}
 	// 没绑就当场绑上。

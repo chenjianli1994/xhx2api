@@ -258,8 +258,11 @@ var shanghaiTZ = func() *time.Location {
 
 // CheckinStatus 查「今日每日发放是否已到账」。
 //
-// 口径是 bills 流水里今天有没有 daily_grant；流水查不到时退回余额的
-// daily_points>0（不精确但比「一律说没签」强）。
+// 口径只有一条：bills 流水里今天有没有 daily_grant。流水查不到时**不猜**——
+// 早先这里是 `usage.Daily > 0`，但 daily_points 是每日积分池的余额（昨天剩的
+// 也 >0），会把「今天还没领」判成「已领」，于是签到直接跳过、面板显示已到账。
+// 2026-12-09 实测踩过：8299378 当日 daily_points=299（昨日余量），流水里没有
+// 今天的 daily_grant，却被判 already。
 func (c *Client) CheckinStatus(ctx context.Context, a *auth.Auth) (checkedIn bool, credits int64, err error) {
 	usage, err := c.UserEntUsageDetail(ctx, a)
 	if err != nil {
@@ -268,9 +271,9 @@ func (c *Client) CheckinStatus(ctx context.Context, a *auth.Auth) (checkedIn boo
 	credits = usage.Remain
 	if today, _, berr := c.DailyGrant(ctx, a); berr == nil {
 		checkedIn = today
-	} else {
-		checkedIn = usage.Daily > 0
 	}
+	// berr != nil 时 checkedIn 保持 false：上层会再查一次 DailyGrant，
+	// 真已领的话那一次就能确认，猜反而会把没领的号漏掉。
 	if checkedIn {
 		a.MarkCheckedIn()
 	}
@@ -380,6 +383,31 @@ func (c *Client) RecentBills(ctx context.Context, a *auth.Auth, limit int) ([]Bi
 	if err != nil {
 		return nil, err
 	}
+	return billRowsOf(data), nil
+}
+
+// RecentIncomeBills 拉「只含发放类」的流水（daily_grant / reward_grant / topup）。
+//
+// 为什么不能拿 RecentBills（type=all）判「这类奖励领没领过」：type=all 恒定只回
+// 最近 100 条，重度账号一天打几百次对话，100 条只覆盖几小时——今天 10:00 领过的
+// 一次性奖励，到 22:00 早被消费行挤出窗口，于是被判成「未领」→ 面板显示「可补领」
+// → 点下去上游幂等回 granted=false，用户看到「没有可补领的」。2026-12-07 实测：
+// 某号 type=all 的窗口只回溯 3 小时（19:32~22:50）且 0 条正向，而 type=income
+// 干净给出 4 条发放（新人礼包/桌面端/移动端/每日）。
+func (c *Client) RecentIncomeBills(ctx context.Context, a *auth.Auth) ([]BillRow, error) {
+	resp, err := c.doJSON(ctx, a, http.MethodGet, c.pointsBase()+BillsPath+"?"+BillsIncomeQuery, nil, c.authHeader(a))
+	if err != nil {
+		return nil, err
+	}
+	data, err := payloadOf(resp, "积分流水")
+	if err != nil {
+		return nil, err
+	}
+	return billRowsOf(data), nil
+}
+
+// billRowsOf 把 bills 响应的 items 解成 BillRow（两种查询串共用）。
+func billRowsOf(data map[string]any) []BillRow {
 	items, _ := data["items"].([]any)
 	out := make([]BillRow, 0, len(items))
 	for _, raw := range items {
@@ -396,7 +424,7 @@ func (c *Client) RecentBills(ctx context.Context, a *auth.Auth, limit int) ([]Bi
 			CreatedAt: text(item, "created_at"),
 		})
 	}
-	return out, nil
+	return out
 }
 
 // UserProfile 是 user_info 里调度用得上的那部分。
@@ -414,6 +442,11 @@ type UserProfile struct {
 	DeviceState string
 	// DeviceReason 是上游解释为什么没绑（如 session_without_bound_device），便于排障。
 	DeviceReason string
+	// Phone 是上游 user_info 里的手机号（可能为空：部分号只绑了微信/邮箱）。
+	//
+	// 顺手带回来是为了让面板能把「同名账号」区分开——单独为手机号再打一次
+	// user_info 不值得。
+	Phone string
 }
 
 // UserProfile 取账号的上游资料：注册时间 + 可信设备绑定状态。
@@ -434,6 +467,7 @@ func (c *Client) UserProfile(ctx context.Context, a *auth.Auth) (UserProfile, er
 	if err != nil {
 		return prof, err
 	}
+	prof.Phone = text(data, "phone")
 	if raw := text(data, "created_at", "register_time", "createdAt"); raw != "" {
 		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
 			if t, perr := time.Parse(layout, raw); perr == nil {

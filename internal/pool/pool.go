@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"math/rand"
 	"sort"
 	"strings"
@@ -49,6 +50,14 @@ const (
 	StrategyWeighted Strategy = "weighted_random"
 	// StrategyLeastInflight 优先选在途最少的号：慢请求场景下吞吐最好。
 	StrategyLeastInflight Strategy = "least_inflight"
+	// StrategySmoothWeighted 是平滑加权轮询（Nginx 的 smooth WRR，移植自
+	// workbuddy-manager 的 grouppool._select_next_account）。
+	//
+	// 与 weighted_random 的区别：随机只保证「长期比例对」，短时间内会连续命中
+	// 同一个号（小池子里尤其明显，看起来像打一个号往死里用）；平滑轮询把每个号
+	// 的权重累加进 current，每次选 current 最大的再减去总权重，既精确按权重
+	// 分配、又不会连续重复。权重口径与 weighted_random 完全一致（weightOf）。
+	StrategySmoothWeighted Strategy = "smooth_weighted"
 )
 
 // ParseStrategy 校验策略名。
@@ -60,11 +69,40 @@ func ParseStrategy(raw string) (Strategy, error) {
 		return StrategyPriority, nil
 	case StrategyWeighted, "weighted", "random":
 		return StrategyWeighted, nil
-	case StrategyLeastInflight, "least":
+	case StrategySmoothWeighted, "smooth", "swrr":
+		return StrategySmoothWeighted, nil
+	// "least_in_flight" 是历史别名：旧面板的 <select> 曾把这个带下划线的值写进
+	// config.json。它必须继续解析成功，否则旧配置升级即报「未知选号策略」；
+	// 归一成规范值后，/status 与面板回显也就跟着变成 least_inflight 了。
+	case StrategyLeastInflight, "least", "least_in_flight":
 		return StrategyLeastInflight, nil
 	}
-	return StrategyRoundRobin, fmt.Errorf("未知选号策略 %q（可选 round_robin/priority/weighted_random/least_inflight）", raw)
+	return StrategyRoundRobin, fmt.Errorf("未知选号策略 %q（可选 round_robin/priority/weighted_random/least_inflight/smooth_weighted）", raw)
 }
+
+// 到期积分分档的判档窗口与默认加成，移植自 workbuddy2api 的
+// internal/pool（pick.go 的 weightOf 与 cooldown.go 的 dueTier）。
+//
+// 四档互斥：命中最近一档给固定加成，不看那批积分有多少，也不按「快过期积分 /
+// 总余额」缩放——只要有一个批次落在更近的窗口里就吃更高权重。默认 12/8/5/3
+// 是让 6 小时档压过闲置补偿上限（5）与相邻档差，否则紧迫度说了不算。
+//
+// 判档窗口固定不配：本仓手上只有「最早一批每日积分到期时刻」这一个快照
+// （scheduler 从 bills 的 expire_at 反推，见 upstream.earliestBatchExpiry），
+// 而每日积分有效期就是 7 天，四档窗口与它天然对齐。要改加成权重用
+// pool.due_weight_6h/1d/3d/7d，要关某一档把它设 0。
+const (
+	dueWindow6H = 6 * time.Hour
+	dueWindow1D = 24 * time.Hour
+	dueWindow3D = 72 * time.Hour
+	dueWindow7D = 168 * time.Hour
+
+	// DefaultDueWeight* 是四档的出厂加成（config 未配时使用）。
+	DefaultDueWeight6H = 12.0
+	DefaultDueWeight1D = 8.0
+	DefaultDueWeight3D = 5.0
+	DefaultDueWeight7D = 3.0
+)
 
 // Config 是池的运行参数（main 从 config 注入，面板可热改一部分）。
 type Config struct {
@@ -80,6 +118,12 @@ type Config struct {
 	PlanCool      time.Duration // 额度不足冷却（0 = 到次日 04:00）
 	IdleWeightPer time.Duration // 每闲置多久权重 +1
 	IdleWeightMax float64       // 权重上限
+	// DueWeight6H/1D/3D/7D 是到期积分四档的固定加成（config: pool.due_weight_*）。
+	// 0 = 关闭该档（显式关掉是有效配置，不能用 <=0 当「未配置」吞掉）。
+	DueWeight6H float64
+	DueWeight1D float64
+	DueWeight3D float64
+	DueWeight7D float64
 	StateFile     string
 }
 
@@ -98,6 +142,12 @@ type Entry struct {
 	InFlight      int     `json:"in_flight"`
 	Credits       int64   `json:"credits"`
 	CreditAt      string  `json:"credit_at,omitempty"`
+	// CreditExpire / CreditExpirePoints 是「最近一批每日积分到期」的快照：
+	// 到期时刻（unix 秒）与那一刻会作废的积分额（只算每日批次，不含奖励/充值）。
+	// 上游 balance 不返回到期时间，只能从 bills 的 expire_at 反推，所以这里只是
+	// 上一次刷新时的观测值——过期不清理，面板按 now 判断是否已过去。
+	CreditExpire       int64 `json:"credit_expire,omitempty"`
+	CreditExpirePoints int64 `json:"credit_expire_points,omitempty"`
 	CheckedIn     string  `json:"checked_in"`
 	LastError     string  `json:"last_error,omitempty"`
 	LastUsed      int64   `json:"last_used"`
@@ -107,11 +157,13 @@ type Entry struct {
 	Fail          int64   `json:"fail"`
 	AvgLatencyMS  int64   `json:"avg_latency_ms"`
 	SessionDead   int     `json:"session_dead"`
-	// Weight 是当前生效的权重（闲置补偿 × 手写权重 × 积分净增倍率），
-	// 只在 weighted_random 策略下影响选号；面板「权重」列显示的就是它。
+	// Weight 是当前生效的权重（闲置补偿 + 到期积分紧迫度加成 + 1 的底数，
+	// 最后乘手写权重），weighted_random / smooth_weighted 两个策略都按它抽样/累加。
 	Weight       float64 `json:"weight"`
 	WeightManual float64 `json:"weight_manual"`
-	CreditMult   float64 `json:"credit_mult"`
+	// CreditDueTier 是当前命中的到期档位（0 = 未落档 / 无批次，6/24/72/168 小时），
+	// 由 weightOf 用同一个 dueTier 判定，面板据此说明「为什么这个号权重更高」。
+	CreditDueTier int `json:"credit_due_tier"`
 	ExpiresAt     int64   `json:"expires_at"`
 	ImportedAt    string  `json:"imported_at,omitempty"`
 	FilePath      string  `json:"file,omitempty"`
@@ -140,11 +192,6 @@ type Pool struct {
 	order  []string // 稳定顺序（按导入顺序），决定轮转起点
 	states map[string]*State
 	cursor int
-
-	// creditMult 是按账号取「积分净增倍率」的钩子（由 main 注入 usage/权重计划）。
-	// nil = 不启用（倍率恒 1）。放在函数里而不是 import usage，是为了保持
-	// pool 不依赖 usage/creditweight：pool 只认识「一个 uid → 一个倍率」。
-	creditMult func(uid string) float64
 
 	dirtyMu sync.Mutex
 	dirty   bool
@@ -199,6 +246,20 @@ func normalizeConfig(cfg Config) Config {
 	if cfg.IdleWeightMax <= 0 {
 		cfg.IdleWeightMax = 5
 	}
+	// 到期档权重只挡负值：0 是「关闭该档」的有效配置（见 Config 字段注释），
+	// 出厂正值由 cmd/server 的 defaults() 给，pool 裸构造时不参与加权。
+	if cfg.DueWeight6H < 0 {
+		cfg.DueWeight6H = DefaultDueWeight6H
+	}
+	if cfg.DueWeight1D < 0 {
+		cfg.DueWeight1D = DefaultDueWeight1D
+	}
+	if cfg.DueWeight3D < 0 {
+		cfg.DueWeight3D = DefaultDueWeight3D
+	}
+	if cfg.DueWeight7D < 0 {
+		cfg.DueWeight7D = DefaultDueWeight7D
+	}
 	return cfg
 }
 
@@ -213,30 +274,71 @@ func (p *Pool) Config() Config {
 func (p *Pool) Configure(fn func(*Config)) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	before := p.cfg.Strategy
 	fn(&p.cfg)
 	p.cfg = normalizeConfig(p.cfg)
+	// 策略变了就清平滑轮询的相位。累加器记的是「按旧权重各号还欠几次」，
+	// 换成新策略后这笔账既对不上新权重、也没有复现价值；留着只会让切换后的
+	// 前几轮选号被历史拖偏（面板上表现为「刚换成平滑轮询就连续打同一个号」）。
+	if p.cfg.Strategy != before {
+		p.resetSWRRLocked()
+	}
 }
 
-// SetCreditMultiplier 注入「账号今日积分净增 → 权重倍率」的函数（nil = 关闭）。
+// dueTier 把「最近一批积分还剩多久到期」折算成档位小时标签（6/24/72/168），
+// 未落任何窗口返回 0。判档只有这一处：weightOf 的加成与面板 Entry.CreditDueTier
+// 都从这里取，避免「页面说 1 天档、选号按 3 天档加权」这种两处各判一套的漂移。
 //
-// 面板改权重计划后不需要重新注入：函数内部自己读最新计划与当天净增，
-// 这样选号路径上永远是热数据，不会出现「面板改了、选号还是旧倍率」。
-func (p *Pool) SetCreditMultiplier(fn func(uid string) float64) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.creditMult = fn
+// 窗口配 0（关档）时自然不命中：left 恒为正数，`left <= 0` 永假。
+func (p *Pool) dueTier(left time.Duration) int {
+	switch {
+	case left <= 0:
+		return 0
+	case left <= dueWindow6H:
+		return 6
+	case left <= dueWindow1D:
+		return 24
+	case left <= dueWindow3D:
+		return 72
+	case left <= dueWindow7D:
+		return 168
+	}
+	return 0
 }
 
-// creditMultiplierLocked 取某账号当前倍率（调用方持锁；无钩子时 1）。
-func (p *Pool) creditMultiplierLocked(uid string) float64 {
-	if p.creditMult == nil {
-		return 1
+// dueLeftLocked 返回最近一批未过期积分的剩余时长（调用方持锁）。
+//
+// 只用 State.CreditExpire 这一个快照（scheduler 刷新时写入的最早一批每日积分
+// 到期时刻）。已过期直接返回 ok=false 而不是负数：到期即作废，那笔积分不该
+// 再抬权重，也不该因为「过期得最狠」把账号顶到最高档。
+func (p *Pool) dueLeftLocked(st *State, now time.Time) (time.Duration, bool) {
+	if st == nil || st.CreditExpire <= 0 {
+		return 0, false
 	}
-	m := p.creditMult(uid)
-	if m <= 0 {
-		return MinManualWeight
+	left := time.Unix(st.CreditExpire, 0).Sub(now)
+	if left <= 0 {
+		return 0, false
 	}
-	return ClampF(m, MinManualWeight, MaxManualWeight)
+	return left, true
+}
+
+// dueBonusLocked 是命中档位的固定加成（调用方持锁）。
+func (p *Pool) dueBonusLocked(st *State, now time.Time) float64 {
+	left, ok := p.dueLeftLocked(st, now)
+	if !ok {
+		return 0
+	}
+	switch p.dueTier(left) {
+	case 6:
+		return p.cfg.DueWeight6H
+	case 24:
+		return p.cfg.DueWeight1D
+	case 72:
+		return p.cfg.DueWeight3D
+	case 168:
+		return p.cfg.DueWeight7D
+	}
+	return 0
 }
 
 // SyncToDir 与 auths 目录对齐：新账号加入、已删除文件账号剔除（状态保留）。
@@ -488,6 +590,8 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 		chosen = p.pickPriority(candidates)
 	case StrategyWeighted:
 		chosen = p.pickWeighted(candidates, now)
+	case StrategySmoothWeighted:
+		chosen = p.pickSmoothWeighted(candidates, now)
 	case StrategyLeastInflight:
 		chosen = p.pickLeastInflight(candidates, inflight)
 	default:
@@ -561,6 +665,58 @@ func (p *Pool) pickWeighted(candidates []string, now time.Time) string {
 	return candidates[len(candidates)-1]
 }
 
+// swrrFloorWeight 是平滑轮询权重的下限，与 weightOf 的钳位同值。
+//
+// 它同时充当 NaN 闸门：NaN 与任何数比较都为 false，一次坏倍率（除零、上游返回
+// 异常值）就能把这个号的累加器永久污染成 NaN——之后它每次比较都输，等于从池子里
+// 静默消失。权重在 weightOf 里已经钳到 ≥0.05，这里再拦一次是因为 weightOf 的
+// 钳位对 NaN 同样不生效（NaN < 0.05 也是 false）。
+const swrrFloorWeight = 0.05
+
+// pickSmoothWeighted 是平滑加权轮询（Nginx smooth WRR）：每个候选先把权重加到
+// 自己的 current 上，选 current 最大者，再让它减去本轮总权重。
+//
+// 为什么不是加权随机：随机只保证长期比例，小池子里会连续命中同一个号（三次里两次
+// 打到同一个，看起来像把号往死里用）。平滑轮询既按权重分配、又不会连续重复，
+// 权重口径与 weighted_random 完全一致（同一个 weightOf）。
+//
+// 调用方持锁；now 由调用方给（测试要固定时间，生产传 pickLocked 的 now）。
+func (p *Pool) pickSmoothWeighted(candidates []string, now time.Time) string {
+	if len(candidates) == 0 {
+		return ""
+	}
+	total := 0.0
+	best := candidates[0]
+	bestScore := math.Inf(-1)
+	for _, uid := range candidates {
+		st := p.states[uid]
+		w := p.weightOf(st, now)
+		if math.IsNaN(w) || w < swrrFloorWeight {
+			w = swrrFloorWeight
+		}
+		st.SWRRCurrent += w
+		total += w
+		// 严格大于：并列时保留先遍历到的那个。生产路径上 candidates 是按 p.order
+		// 生成的，等价于「池内更靠前的号赢」；换 >= 就会变成最后遍历到的赢，选号方向
+		// 依赖遍历方向，同样的配置重启后倾斜方向会变，排障时无从复现。
+		if st.SWRRCurrent > bestScore {
+			bestScore = st.SWRRCurrent
+			best = uid
+		}
+	}
+	p.states[best].SWRRCurrent -= total
+	return best
+}
+
+// resetSWRRLocked 把全部账号的平滑轮询累加器归零（调用方持锁）。
+func (p *Pool) resetSWRRLocked() {
+	for _, st := range p.states {
+		if st != nil {
+			st.SWRRCurrent = 0
+		}
+	}
+}
+
 // pickLeastInflight 取在途最少的号（相同则轮转）。
 func (p *Pool) pickLeastInflight(candidates []string, inflight map[string]int) string {
 	least := inflight[candidates[0]]
@@ -578,39 +734,62 @@ func (p *Pool) pickLeastInflight(candidates []string, inflight map[string]int) s
 	return p.pickRoundRobin(tied)
 }
 
-// weightOf 计算权重：闲置补偿（基础项）× 手写权重 × 积分净增倍率。
+// weightOf 计算权重，公式与 workbuddy2api 的 internal/pool（pick.go weightOf）同口径：
 //
-// 三个因子分开的理由：
-//   - 闲置补偿是**自动**的公平性（刚冷却完的号最久没用，该优先补偿）；
-//   - 手写权重是**人工**意图（这个号额度多 / 想少用）；
-//   - 积分净增倍率是**上游反馈**（今天赚得多说明这个号健康、能多喂）。
-// 先算出闲置项并按其上限钳制，再乘后两个因子——否则 5 的闲置上限会把
-// 手写权重 10 直接吃掉，设置看起来「不生效」。
+//	weight = (1 + 到期积分档加成 + 闲置补偿) × 手写权重
+//
+// 为什么是加法：到期档表达的是「谁更紧迫」的相对排序。乘进手写权重的话，
+// 手写 0.1 的号即使 6 小时内到期也会被压到比闲置号还低，紧迫度等于白算。
+// 底数 1.0 保证全员无积分无闲置时权重也不为 0（否则抽签退化）。
+//
+// 与上游的两处刻意差异：
+//   - 上游还有「余额项 = credits/maxCredits × credit_weight（出厂 10）」。不移植：
+//     余额多不多已经由管理员的手写权重与日常消耗体现，再叠一个能压过档位差的
+//     余额项，就会出现「快过期的号反而不被选中」——那正是上游 10.0 出厂值的成因。
+//   - 上游没有「今日积分净增倍率」，本仓原本有，2026-12-08 按要求移除：净增高
+//     说明这个号刚被大量使用，与「到期优先」的目标正好相反。
+//
+// 降权期（DegradeUntil）×0.2 放在最后：它表达「这个号最近在连败」，应压过一切
+// 正向加成。闲置项单独按 IdleWeightMax 封顶（与上游一致），不是把总量钳到 5。
 func (p *Pool) weightOf(st *State, now time.Time) float64 {
-	w := 1.0
+	idle := 0.0
 	if st.LastUsed > 0 {
-		idle := now.Sub(time.Unix(st.LastUsed, 0))
-		if idle > 0 {
-			w += float64(idle) / float64(p.cfg.IdleWeightPer)
+		if d := now.Sub(time.Unix(st.LastUsed, 0)); d > 0 {
+			idle = float64(d) / float64(p.cfg.IdleWeightPer)
 		}
 	} else {
-		w += p.cfg.IdleWeightMax // 从未用过的号直接给满权重，尽快试水
+		idle = p.cfg.IdleWeightMax // 从未用过的号给满闲置补偿，尽快试水
 	}
-	if now.Unix() < st.DegradeUntil {
-		w *= 0.2 // 降权期：仍可用，但明显靠后
+	if idle > p.cfg.IdleWeightMax {
+		idle = p.cfg.IdleWeightMax
 	}
-	if w > p.cfg.IdleWeightMax {
-		w = p.cfg.IdleWeightMax
+	if idle < 0 {
+		idle = 0
 	}
+
+	w := 1 + p.dueBonusLocked(st, now) + idle
 	w *= NormalizeWeight(st.WeightManual)
-	w *= p.creditMultiplierLocked(st.UID)
-	if limit := MaxManualWeight * p.cfg.IdleWeightMax; w > limit {
+	if now.Unix() < st.DegradeUntil {
+		w *= 0.2
+	}
+	if limit := (1 + p.cfg.IdleWeightMax + maxDueWeight(p.cfg)) * MaxManualWeight; w > limit {
 		w = limit
 	}
 	if w < 0.05 {
 		w = 0.05
 	}
 	return w
+}
+
+// maxDueWeight 是四档加成里的最大值，用于算权重上界（防配置填出天文数字）。
+func maxDueWeight(cfg Config) float64 {
+	m := 0.0
+	for _, v := range []float64{cfg.DueWeight6H, cfg.DueWeight1D, cfg.DueWeight3D, cfg.DueWeight7D} {
+		if v > m {
+			m = v
+		}
+	}
+	return m
 }
 
 // Release 结算一次请求。
@@ -793,13 +972,20 @@ func (p *Pool) List() []Entry {
 			BreakerUntil: st.BreakerUntil, DegradeUntil: st.DegradeUntil,
 			FailCount: st.FailCount, InFlight: st.InFlight,
 			Credits: firstNonZero(st.Credits, snap.Credit), CreditAt: snap.CreditAt,
+			CreditExpire: st.CreditExpire, CreditExpirePoints: st.CreditExpirePoints,
 			CheckedIn: snap.CheckedIn, LastError: st.LastError,
 			LastUsed: st.LastUsed, LastSuccess: st.LastSuccess,
 			Total: st.Total, Success: st.Success, Fail: st.Fail,
 			AvgLatencyMS: st.AvgLatencyMS, SessionDead: st.SessionDead,
 			Weight:       round2(p.weightOf(st, now)),
 			WeightManual: NormalizeWeight(st.WeightManual),
-			CreditMult:   round2(p.creditMultiplierLocked(uid)),
+			CreditDueTier: func() int {
+				left, ok := p.dueLeftLocked(st, now)
+				if !ok {
+					return 0
+				}
+				return p.dueTier(left)
+			}(),
 			ExpiresAt: snap.ExpiresAt, ImportedAt: snap.ImportedAt,
 			FilePath: a.FilePath, HasRefresh: snap.RefreshToken != "",
 			DeviceBound: snap.DeviceBound,
@@ -915,6 +1101,25 @@ func (p *Pool) NoteCredits(uid string, credits int64) {
 	}
 }
 
+// NoteCreditExpiry 记录「最近一批每日积分的到期时刻与额度」（余额刷新时拿到）。
+//
+// expire<=0 表示上游这次没给出任何未过期批次（例如今天还没发分），此时清掉旧值：
+// 留着上一次的旧时刻会让面板在批次已经作废后继续报「即将到期」。
+func (p *Pool) NoteCreditExpiry(uid string, expire, points int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.states[uid]
+	if st == nil {
+		return
+	}
+	if expire <= 0 {
+		st.CreditExpire, st.CreditExpirePoints = 0, 0
+	} else {
+		st.CreditExpire, st.CreditExpirePoints = expire, points
+	}
+	p.markDirtyLocked()
+}
+
 // NoteRegistered 记录「上游确认该号今天有每日发放」等外部事实。
 func (p *Pool) NoteCheckedIn(uid string, at time.Time) {
 	p.mu.Lock()
@@ -948,6 +1153,9 @@ func newState(a *auth.Auth) *State {
 		UID: snap.UID, Nickname: snap.Nickname,
 		Credits: snap.Credit, CreditAt: snap.CreditAt, CheckedInAt: snap.CheckedIn,
 		Priority: 100,
+		// 显式写 0 而不是靠零值：累加器一旦被谁误抄成持久化字段，
+		// 这里就是「新建账号从零相位起跑」的唯一注解。
+		SWRRCurrent: 0,
 	}
 }
 

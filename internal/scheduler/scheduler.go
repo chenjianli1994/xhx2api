@@ -61,6 +61,8 @@ type Config struct {
 // 前值，取增量是零成本的。
 type CreditHook interface {
 	AddIncome(uid, account string, credits float64, at time.Time)
+	// NoteBalance 每次都收真实余额采样，面板「今日积分」用它算真实扣分。
+	NoteBalance(uid, account string, balance float64, at time.Time)
 }
 
 // Scheduler 是周期任务执行器。
@@ -95,7 +97,13 @@ type JobResult struct {
 	OK        int       `json:"ok"`
 	Failed    int       `json:"failed"`
 	Skipped   int       `json:"skipped"`
-	Details   []string  `json:"details,omitempty"`
+	// NoRefresh 是 Skipped 里「根本没有续期凭证」的那部分。
+	//
+	// 保活跳过有两种完全不同的原因：没有 refresh_token（票据到期即作废，只能
+	// 重新登录）与不在 6 小时窗口内（健康，不用管）。只报一个 Skipped，用户
+	// 看不出区别，每次都得手动去查账号文件——2026-12-08 就为此被问过一次。
+	NoRefresh int      `json:"no_refresh,omitempty"`
+	Details   []string `json:"details,omitempty"`
 }
 
 // New 建调度器。
@@ -120,24 +128,34 @@ func (s *Scheduler) SetCreditHook(h CreditHook) {
 //
 // 只记上涨：余额下跌是消费，消费已经在请求路径上按 token 估算记账，
 // 这里再记一次会重复计数（余额下跌还包含上游的其它扣减，口径不同）。
+//
+// 同时把**每次**采样交给 NoteBalance：真实扣分只能由余额差得出，而估算值
+// 与实际差一个数量级（2026-12-07 实测：估算 635 分 / 余额只掉 7 分）。
 func (s *Scheduler) noteCredits(uid string, credits int64) {
 	prev := int64(0)
 	account := uid
+	hasPrev := false
 	if e, ok := s.pool.Get(uid); ok {
 		prev = e.Credits
+		hasPrev = true
 		if e.Nickname != "" {
 			account = e.Nickname
 		}
 	}
-	s.pool.NoteCredits(uid, credits)
-	if credits <= prev {
-		return
-	}
 	s.hookMu.RLock()
 	h := s.hook
 	s.hookMu.RUnlock()
+	now := time.Now()
 	if h != nil {
-		h.AddIncome(uid, account, float64(credits-prev), time.Now())
+		h.NoteBalance(uid, account, float64(credits), now)
+	}
+	s.pool.NoteCredits(uid, credits)
+	// 池里原本没有余额（0）时不能当作「从 0 涨到 X」：那是首次采样，不是入账。
+	if credits <= prev || !hasPrev {
+		return
+	}
+	if h != nil {
+		h.AddIncome(uid, account, float64(credits-prev), now)
 	}
 }
 
@@ -372,8 +390,16 @@ func (s *Scheduler) CheckinAccount(ctx context.Context, a *auth.Auth) CheckinOut
 		}
 		return out
 	}
+	// 走到这里的号：绑了可信设备、历史上发过每日积分、今天流水里还没有。
+	//
+	// 2026-12-09 逆向确认：上游早就不是「0 点自动到账」了，每日 300 分要在
+	// 客户端「每日积分」卡片里点领取（POST /api/web/points/v2/daily-claim，
+	// 带阿里云验证码票据）；`desktop/v1/login/points/grant` 是登录奖励，不是这条。
+	// 票据只能由官方客户端渲染进程里的 SDK 实例签发，外部复刻实测全部被拒
+	// （见 docs/方案/账号与积分签到.md），所以这里如实说「需要人工领」，
+	// 不要再写「上游尚未发放」——那句话会让用户以为等一会儿就会到账。
 	out.Status = "pending"
-	out.Message = "上游今日尚未发放，稍后再试"
+	out.Message = "上游每日积分需主动领取：请在官方客户端点「领取积分」，领完回面板刷新"
 	return out
 }
 
@@ -452,6 +478,10 @@ func (s *Scheduler) profile(ctx context.Context, a *auth.Auth) (prof deviceProfi
 	a.Apply(func(d *auth.Data) {
 		if !remote.CreatedAt.IsZero() {
 			d.RegisterAt = remote.CreatedAt.Format(time.RFC3339)
+		}
+		// 手机号是面板区分同名账号的唯一手段；旧记录没这一项，补齐后就不再变。
+		if remote.Phone != "" {
+			d.Phone = remote.Phone
 		}
 		d.DeviceBound = prof.DeviceState
 		d.DeviceCheckedAt = time.Now().Format(time.RFC3339)
@@ -576,8 +606,17 @@ func (s *Scheduler) keepaliveAll(ctx context.Context) JobResult {
 			continue
 		}
 		a := s.pool.AuthByUID(uid)
-		if a == nil || !a.CanRefresh() {
+		if a == nil {
 			result.Skipped++
+			continue
+		}
+		if !a.CanRefresh() {
+			// 没有 refresh_token 的号（裸 token / IAM 通道导入）在这条路径上
+			// 永远续不了：请求都发不出去，到期就是废票。
+			result.Skipped++
+			result.NoRefresh++
+			result.Details = append(result.Details,
+				fmt.Sprintf("%s: 没有 refresh_token，无法自动续期（到期前需用浏览器授权或桌面端通道重新登录导入）", uid))
 			continue
 		}
 		// 窗口 6h，而调度按小时检查（见 runDueJobs）：窗口必须大于间隔，
@@ -630,7 +669,7 @@ func (s *Scheduler) RefreshBalances(ctx context.Context) JobResult {
 		if a == nil {
 			continue
 		}
-		usage, err := s.up.UserEntUsageDetail(ctx, a)
+		usage, err := s.up.UserEntUsageDetailWithExpiry(ctx, a)
 		if err != nil {
 			result.Failed++
 			result.Details = append(result.Details, fmt.Sprintf("%s: %v", uid, err))
@@ -638,6 +677,7 @@ func (s *Scheduler) RefreshBalances(ctx context.Context) JobResult {
 		}
 		result.OK++
 		s.noteCredits(uid, usage.Remain)
+		s.pool.NoteCreditExpiry(uid, usage.Expire, usage.ExpirePoints)
 		s.pool.Update(uid, func(st *pool.State) {
 			st.CreditAt = time.Now().Format(time.RFC3339)
 		})
@@ -667,6 +707,7 @@ func (s *Scheduler) RefreshOne(ctx context.Context, uid string) (upstream.EntUsa
 		return usage, err
 	}
 	s.noteCredits(uid, usage.Remain)
+	s.pool.NoteCreditExpiry(uid, usage.Expire, usage.ExpirePoints)
 	s.pool.Update(uid, func(st *pool.State) { st.CreditAt = time.Now().Format(time.RFC3339) })
 	_ = a.SaveAtomic()
 	return usage, nil
