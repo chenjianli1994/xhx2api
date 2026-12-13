@@ -33,7 +33,9 @@
     device: { id: null, timer: null },
     // 账号表的筛选/排序/分页。全是内存态：数据源仍是 overview 快照，
     // 切筛选不发请求，也不改 10 秒轮询节奏。
-    accView: { q: "", status: "all", sort: "default", size: 50, page: 1 },
+    // 默认按「最近调用」排序：最近用过的排前面，没调过的沉底。
+    // 「异常优先」仍保留为可选项（accRank 只给那个选项用）。
+    accView: { q: "", status: "all", sort: "last_used", size: 50, page: 1 },
   };
 
   // 账号表的 keyed 行缓存：uid → { el, sig }。轮询时按签名做增量更新，
@@ -854,6 +856,10 @@
     // ① 过滤 → ② 排序 → ③ 分页，全在内存里完成。
     // 顺序不能换：先分页再排序会让「第 2 页」的含义随排序变，翻页时内容乱跳。
     const filtered = list.filter((a) => accMatch(a, v));
+    // 排序下拉要跟 state 保持一致：默认值改成 last_used 后，下拉框若不回写
+    // 会一直显示第一项「异常优先」，与实际排序不符。
+    const sortSel = $("#accSort");
+    if (sortSel && sortSel.value !== v.sort) sortSel.value = v.sort;
     const sorted = accSortList(filtered, v.sort);
     const total = sorted.length;
     const size = v.size > 0 ? v.size : Math.max(1, total);
