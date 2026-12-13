@@ -70,7 +70,10 @@
     "balance_refresh_minutes": 5,
     "include_disabled_in_tasks": false,
     "new_account_grace_days": 3,
-    "concurrency": 2
+    "concurrency": 2,
+    "checkin_via_client": false,
+      "checkin_gap_min_seconds": 20,
+      "checkin_gap_max_seconds": 30
   },
   "session_sticky": {
     "enabled": true,

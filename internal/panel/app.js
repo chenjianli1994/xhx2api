@@ -401,8 +401,13 @@
 
   // 排序分组：异常优先。0 禁用 / 1 冷却 / 2 暂停 / 3 正常，组内按导入顺序（列表原序）。
   function accRank(a) {
-    const s = accStatus(a);
-    return s === "off" ? 0 : s === "cool" ? 1 : s === "paused" ? 2 : 3;
+    // 只有「冷却 / 熔断」置顶（这是需要人去处理的状态）。
+    //
+    // 「已禁用 / 已暂停」刻意**不参与排序**：它们是用户点开关产生的状态，
+    // 一旦参与排序，点开关的瞬间那一行就会换位置——先是被排到最前（看着像
+    // 关错了号），改成沉底后仍然会跳（2026-12-13 两次反馈）。同 rank 时
+    // Array.sort 稳定，保持服务端下发的顺序，行就原地不动。
+    return accStatus(a) === "cool" ? 0 : 1;
   }
 
   function accSortList(list, sort) {
@@ -610,6 +615,28 @@
     return { text: `${date} · ${days}天`, cls: "", tip };
   }
 
+  // 操作列图标：内联 SVG（lucide 风格，15px、currentColor、描边 1.8）。
+  // 为什么不用文字：十几个动作挤在固定宽的操作列里，中文标签既占宽又把行高顶高，
+  // 一屏能扫的账号数明显变少；图标 + title 悬停提示更省地方，也不丢可读性。
+  const ICON_PATHS = {
+    checkin: '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M8 2v4M16 2v4M3 10h18"/><path d="m9 16 2 2 4-4"/>',
+    note: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+    loginClient: '<path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><path d="m10 17 5-5-5-5"/><path d="M15 12H3"/>',
+    test: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
+    resume: '<polygon points="6 3 20 12 6 21 6 3"/>',
+    revive: '<path d="M21 12a9 9 0 1 1-9-9"/><path d="M21 3v6h-6"/>',
+    weight: '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>',
+    remove: '<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+    up: '<path d="m18 15-6-6-6 6"/>',
+    down: '<path d="m6 9 6 6 6-6"/>',
+  };
+  function iconBtn(act, uid, icon, title, extra = "", cls = "") {
+    const path = ICON_PATHS[icon] || "";
+    return `<button class="icon-btn${cls ? " " + cls : ""}" data-act="${act}" data-uid="${esc(uid)}"${extra} `
+      + `title="${esc(title)}" aria-label="${esc(title)}">`
+      + `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" `
+      + `stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${path}</svg></button>`;
+  }
   function accRowHtml(a, maxCred) {
     const now = Date.now() / 1000;
     const st = accountState(a);
@@ -638,29 +665,29 @@
     actions.push(`<button class="switch${schedOn ? " on" : ""}" data-act="toggle-sched" data-uid="${esc(a.uid)}" ` +
       `role="switch" aria-checked="${schedOn}" title="${schedOn ? "调度开启中（点一下关掉：账号保留，不再参与选号）" : "调度已关闭（点一下恢复参与选号）"}">` +
       `<i></i></button>`);
-    actions.push(`<button class="btn mini" data-act="checkin" data-uid="${esc(a.uid)}">签到</button>`);
-    actions.push(`<button class="btn mini" data-act="balance" data-uid="${esc(a.uid)}">余额</button>`);
+    const checkinTip = signed ? "今日已签到" : "签到：先查今天领没领，没领就调官方客户端自动领取（会重启客户端）";
+    actions.push(iconBtn("checkin", a.uid, "checkin", checkinTip, "", signed ? "ok" : "bad"));
     // 备注：改一次就写进账号文件（换机器打开面板也还在），显示在账号列第二行。
-    actions.push(`<button class="btn mini" data-act="note" data-uid="${esc(a.uid)}" data-note="${esc(a.note || "")}" title="设置备注（显示在账号列第二行，留空即清除）">备注</button>`);
+    actions.push(iconBtn("note", a.uid, "note", "设置备注（显示在账号列第二行，留空即清除）", ` data-note="${esc(a.note || "")}"`));
     // 登录到客户端：把该号凭证写进官方客户端的登录态文件并重启它。
     // 这条路的用处是去客户端里点「领取积分」——每日 300 只能在客户端里领
     // （验证码票据只能由客户端渲染进程内的 SDK 签发，面板复刻不出来）。
-    actions.push(`<button class="btn mini" data-act="login-client" data-uid="${esc(a.uid)}" title="把该账号凭证写进官方客户端并重启客户端（会替换客户端当前登录，原登录态自动备份）">登录客户端</button>`);
+    actions.push(iconBtn("login-client", a.uid, "loginClient", "把该账号凭证写进官方客户端并重启（会替换客户端当前登录，原登录态自动备份）"));
     // 测连通：真发一次最小对话走网关同一条上游路径。列表状态来自本地历史，
     // 一个刚导入、从没发过请求的号即使已被吊销也显示正常；user_info 又测不出
     // 「对话域被限流」，只有真的发一次 chat 才能回答「这个模型现在能不能用」。
     const testModel = (state.overview && state.overview.default_model) || "";
-    actions.push(`<button class="btn mini" data-act="test" data-uid="${esc(a.uid)}" title="用一次真实对话测模型能否正常调用（默认模型 ${esc(testModel || "未配置")}，会弹窗让你指定模型）">测连通</button>`);
+    actions.push(iconBtn("test", a.uid, "test", "测连通：真发一次对话（默认模型 " + (testModel || "未配置") + "，会弹窗让你指定模型）"));
     if (!a.disabled && a.paused) {
       // 「暂停」按钮已按需求移除，但已暂停的号仍要能恢复：否则那一行没有任何
       // 入口能把它放回调度，只能去改状态文件。
-      actions.push(`<button class="btn mini" data-act="resume" data-uid="${esc(a.uid)}">恢复</button>`);
+      actions.push(iconBtn("resume", a.uid, "resume", "恢复调度（该号已暂停）"));
     } else if (!a.disabled) {
       if (a.cooldown_until > now || a.breaker_until > now) {
-        actions.push(`<button class="btn mini" data-act="revive" data-uid="${esc(a.uid)}">解冻</button>`);
+        actions.push(iconBtn("revive", a.uid, "revive", "解除冷却/熔断，立即回到可调度"));
       }
     }
-    actions.push(`<button class="btn mini danger" data-act="remove" data-uid="${esc(a.uid)}">移除</button>`);
+    actions.push(iconBtn("remove", a.uid, "remove", "移除账号（凭证备份到 auths/removed/）", "", "danger"));
     // 权重 = (1 + 到期积分档加成 + 闲置补偿) × 手写权重。手写值放小字后缀：
     // 只显示最终值会看不出「我设的 3 怎么变成 18 了」，只显示手写值又看不出
     // 到期加成在起作用。到期档位来自后端 credit_due_tier（0 = 未落档）。
@@ -671,11 +698,11 @@
     const weightTip = `最终权重 ${(a.weight || 0).toFixed(2)} = (1 + 到期加成 + 闲置补偿) × 手写权重 ${wm}`
       + (dueTag ? `；最近一批积分${dueTag}到期，已按对应档位加成` : "；最近没有临近到期的积分批次");
     const weightCell = `<div class="n" title="${esc(weightTip)}">${(a.weight || 0).toFixed(2)}<span class="uid muted"> (×${wm})</span></div>
-      <button class="btn mini" data-act="weight" data-uid="${esc(a.uid)}" data-weight="${wm}">改权重</button>`;
+      ${iconBtn("weight", a.uid, "weight", "改手写权重（1–10）", ` data-weight="${wm}"`)}`;
     // 自定义顺序下才给上移/下移：默认排序里「上移」没有意义（位置由排序决定）。
     if (state.accView.sort === "custom") {
-      actions.unshift(`<button class="btn mini" data-act="ord-up" data-uid="${esc(a.uid)}" title="上移一位">↑</button>`);
-      actions.push(`<button class="btn mini" data-act="ord-down" data-uid="${esc(a.uid)}" title="下移一位">↓</button>`);
+      actions.unshift(iconBtn("ord-up", a.uid, "up", "上移一位"));
+      actions.push(iconBtn("ord-down", a.uid, "down", "下移一位"));
     }
     // data-label 是手机端「卡片化」用的：≤760px 时表头隐藏、每个 td 前面
     // 用 ::before 打出字段名，否则一屏数字看不出哪列是哪列。
@@ -1204,6 +1231,9 @@
       group: "ops",
       fields: [
         { path: "schedule.checkin_enabled", label: "开启签到", type: "bool" },
+        { path: "schedule.checkin_via_client", label: "签到走客户端领取", type: "bool", hint: "开启后自动切号并驱动官方客户端点「领取积分」（会重启客户端，约 30 秒/号；关闭时只提示去客户端领）" },
+      { path: "schedule.checkin_gap_min_seconds", label: "签到间隔下限", type: "number", hint: "两个账号的客户端领取之间至少停多少秒，0 = 不停" },
+      { path: "schedule.checkin_gap_max_seconds", label: "签到间隔上限", type: "number", hint: "上限；与下限相同即固定间隔" },
         { path: "schedule.keepalive_enabled", label: "开启保活", type: "bool" },
         { path: "schedule.balance_refresh_enabled", label: "定时刷余额", type: "bool" },
         { path: "schedule.checkin_hours", label: "签到小时", type: "list", hint: "逗号分隔，如 9" },
@@ -1912,11 +1942,19 @@
     btn.disabled = true;
     try {
       if (act === "checkin") {
+        // 每日 300 分只能在官方客户端里点「领取积分」领（验证码票据只能由客户端
+        // 渲染进程内的 SDK 签发），所以这个按钮 = 先查今天领没领，没领就切号 +
+        // 重启客户端 + 代点。会重启客户端，先确认一次。
+        const acc = ((state.overview && state.overview.accounts) || []).find(
+          (x) => String(x.uid) === String(uid));
+        const who = (acc && (acc.phone || acc.nickname)) || uid;
+        // 不弹确认框：这个按钮的副作用（替换客户端登录 + 重启）已写在账号页说明
+        // 和文档里，每点一次都问会让人以为按钮没生效（2026-12-11 用户要求）。
+        toast("正在检查并领取，请勿操作客户端…", "warn");
         const r = await api(`/panel/api/accounts/${encodeURIComponent(uid)}/checkin`, { method: "POST" });
-        // 三档而不是两档：unbound / pending 是「上游的状态」，不是这次操作失败。
-        // 全用绿色会显得「签到成功」；全用红色又会让人来查网关。
-        const kind = r.status === "failed" ? "bad" : (r.status === "ok" || r.status === "already") ? "ok" : "warn";
-        toast(`签到：${r.status} — ${r.message}`, kind);
+        const kind = r.status === "failed" ? "bad" : (r.status === "claimed" || r.status === "already") ? "ok" : "warn";
+        toast(`签到：${r.status} — ${r.message || r.detail || ""}`, kind);
+        await loadOverview();
       } else if (act === "weight") {
         // 手写权重：1 = 不干预（默认）；范围见后端 MinManualWeight/MaxManualWeight。
         // prompt 而不是自建弹窗：这是一次性输入一个数字，多一个 modal 就多一份
@@ -1944,9 +1982,6 @@
         const on = btn.getAttribute("aria-checked") === "true";
         await api(`/panel/api/accounts/${encodeURIComponent(uid)}/${on ? "disable" : "enable"}`, { method: "POST" });
         toast(on ? "已关闭调度（账号保留，不再参与选号）" : "已开启调度", "ok");
-      } else if (act === "balance") {
-        const r = await api(`/panel/api/accounts/${encodeURIComponent(uid)}/balance`, { method: "POST" });
-        toast(`余额 ${fmtNum(r.remain)} 分（每日 ${fmtNum(r.daily)} / 奖励 ${fmtNum(r.reward)}）`, "ok");
       } else if (act === "note") {
         // 备注走 prompt 而不是行内编辑：它一天改不了几次，行内输入框会长期
         // 占着第二行的位置，还容易被误触。
@@ -1961,7 +1996,11 @@
         toast(note.trim() ? "备注已保存" : "备注已清除", "ok");
       } else if (act === "login-client") {
         // 会挤掉客户端当前登录，必须先确认：这是唯一会动客户端状态的按钮。
-        const who = a.phone || a.nickname || uid;
+        // 注意：这里只有 uid（data-uid），账号对象要从 overview 里查——直接写 a.xxx
+        // 会抛 "a is not defined"（2026-12-09 现场踩到，OCR 截图报的就是这句）。
+        const acc = ((state.overview && state.overview.accounts) || []).find(
+          (x) => String(x.uid) === String(uid));
+        const who = (acc && (acc.phone || acc.nickname)) || uid;
         if (!confirm(`把 ${who} 的凭证写进官方客户端并重启客户端？\n\n` +
           `· 客户端当前登录会被替换（原 auth.json 会备份）\n` +
           `· 客户端会重启一次，约 10 秒后可用\n` +
@@ -1977,12 +2016,10 @@
       } else if (act === "test") {
         // 让用户指定模型：同一个号可能对某个模型可用、对另一个被限流；
         // 留空就用面板默认模型，并记住上次输入（下次点开就是它）。
+        // 不弹输入框：用户要的是「点一下就知道通不通」，每次问模型多一步
+        // （2026-12-11）。仍然沿用旧版输入框里记住的模型，没有就用默认模型。
         const def = (state.overview && state.overview.default_model) || "";
-        const last = localStorage.getItem("xhx-test-model") || "";
-        const verdict = prompt(`用哪个模型测连通？会真发一次对话（约 1-20 秒）。\n留空 = 默认模型${def ? " " + def : ""}`, last);
-        if (verdict === null) return; // 取消
-        const model = verdict.trim() || def;
-        if (verdict.trim()) localStorage.setItem("xhx-test-model", verdict.trim());
+        const model = localStorage.getItem("xhx-test-model") || def;
         // 先报一声再探：一次对话平常几秒，思考型模型首字曾到 17 秒，中间没有
         // 反馈的话用户会以为按钮没响应、反复点。
         toast(`正在用 ${model || "(默认)"} 探测 ${uid} …`, "warn");

@@ -208,6 +208,9 @@ func main() {
 		BalanceRefreshMinutes: cfg.Schedule.BalanceRefreshMinutes,
 		IncludeDisabled:       cfg.Schedule.IncludeDisabledInTasks,
 		NewAccountGraceDays:   cfg.Schedule.NewAccountGraceDays, Concurrency: cfg.Schedule.Concurrency,
+		CheckinViaClient: cfg.Schedule.CheckinViaClient, ClientPath: cfg.Panel.ClientPath,
+		CheckinGapMinSeconds: cfg.Schedule.CheckinGapMinSeconds,
+		CheckinGapMaxSeconds: cfg.Schedule.CheckinGapMaxSeconds,
 	})
 	// 余额上涨记成当日入账（面板「今日积分」用）。
 	sch.SetCreditHook(rec)
@@ -408,6 +411,12 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 			}
 			sc.IncludeDisabled = c.Schedule.IncludeDisabledInTasks
 			sc.NewAccountGraceDays = c.Schedule.NewAccountGraceDays
+			// 这两个漏了会让面板上「签到走客户端领取」勾了不生效，只能重启——
+			// 用户会以为是开关坏了（2026-12-09 现场问过一次）。
+			sc.CheckinViaClient = c.Schedule.CheckinViaClient
+				sc.CheckinGapMinSeconds = c.Schedule.CheckinGapMinSeconds
+				sc.CheckinGapMaxSeconds = c.Schedule.CheckinGapMaxSeconds
+			sc.ClientPath = c.Panel.ClientPath
 			if c.Schedule.Concurrency > 0 {
 				sc.Concurrency = c.Schedule.Concurrency
 			}

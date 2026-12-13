@@ -20,6 +20,7 @@ package scheduler
 
 import (
 	"context"
+	"math/rand"
 	"fmt"
 	"log"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"github.com/rsfree/xhx2api/internal/auth"
+	"github.com/rsfree/xhx2api/internal/clientclaim"
 	"github.com/rsfree/xhx2api/internal/pool"
 	"github.com/rsfree/xhx2api/internal/upstream"
 )
@@ -52,6 +54,17 @@ type Config struct {
 	NewAccountGraceDays int
 	// Concurrency 单轮任务并发账号数（默认 2，避免同一出口瞬间打多个账号）。
 	Concurrency int
+	// CheckinViaClient 开启后用官方客户端完成每日积分领取（切号 + 重启 + 点按钮）。
+	// 默认关：它会打断正在使用的客户端，且一次只能处理一个账号。
+	CheckinViaClient bool
+
+	// CheckinGapMinSeconds / CheckinGapMaxSeconds：两个账号的客户端操作之间
+	// 至少停多久（秒）。客户端每次领取都要重启并换一个账号登录，几分钟内连着
+	// 换 5 个账号是很明显的脚本特征。0 表示不停（单号签到走不到这里）。
+	CheckinGapMinSeconds int
+	CheckinGapMaxSeconds int
+	// ClientPath 官方客户端可执行文件路径（空则从运行进程反查）。
+	ClientPath string
 }
 
 // CreditHook 接收「余额涨了」这一事实（usage.Recorder 实现它）。
@@ -84,6 +97,22 @@ type Scheduler struct {
 	mobileMu   sync.Mutex
 	mobileDone map[string]bool
 
+	// clientMu 串行化「用官方客户端领分」。
+	//
+	// 客户端是单实例进程、登录态是单个 auth.json：两个账号并发跑
+	// ClaimDaily 会各自 Stop/Write/Start 一遍，后写的凭证覆盖先写的，
+	// 点击还可能点在别人的账号上。checkinAll 默认 Concurrency=2，所以这把
+	// 锁不是保险而是必需。
+	clientMu sync.Mutex
+	// clientClaim 是领分调用入口，做成字段以便测试注入假实现验证串行性。
+	clientClaim clientClaimFunc
+	// claimMaxRetries 是「领分失败后再试几次」（总尝试 = 1 + 本值）。
+	claimMaxRetries int
+	// claimRetryDelay 是两次尝试之间的等待（用户要求 30 秒）。
+	claimRetryDelay time.Duration
+	// confirmClaimFn 仅测试注入：默认走 upstream.CheckinStatus 回读。
+	confirmClaimFn func(ctx context.Context, a *auth.Auth) bool
+
 	// 最近一次执行结果（面板展示）。
 	resultMu sync.RWMutex
 	results  map[string]JobResult
@@ -111,9 +140,12 @@ func New(p *pool.Pool, up *upstream.Client, cfg Config) *Scheduler {
 	cfg = normalize(cfg)
 	return &Scheduler{
 		pool: p, up: up, cfg: cfg,
-		lastRun:    map[string]string{},
-		mobileDone: map[string]bool{},
-		results:    map[string]JobResult{},
+		lastRun:     map[string]string{},
+		mobileDone:  map[string]bool{},
+		results:     map[string]JobResult{},
+		clientClaim: clientclaim.ClaimDaily,
+		claimMaxRetries:  3,
+		claimRetryDelay:  30 * time.Second,
 	}
 }
 
@@ -171,6 +203,14 @@ func normalize(cfg Config) Config {
 	}
 	if cfg.Concurrency <= 0 {
 		cfg.Concurrency = 2
+	}
+	// 间隔：负数归零，上限小于下限时以下限为准（不要静默改成 0，那会让
+	// 面板填错的人也以为间隔生效了）。
+	if cfg.CheckinGapMinSeconds < 0 {
+		cfg.CheckinGapMinSeconds = 0
+	}
+	if cfg.CheckinGapMaxSeconds < cfg.CheckinGapMinSeconds {
+		cfg.CheckinGapMaxSeconds = cfg.CheckinGapMinSeconds
 	}
 	return cfg
 }
@@ -398,9 +438,149 @@ func (s *Scheduler) CheckinAccount(ctx context.Context, a *auth.Auth) CheckinOut
 	// 票据只能由官方客户端渲染进程里的 SDK 实例签发，外部复刻实测全部被拒
 	// （见 docs/方案/账号与积分签到.md），所以这里如实说「需要人工领」，
 	// 不要再写「上游尚未发放」——那句话会让用户以为等一会儿就会到账。
+	// 开了「用客户端自动领」就别只报 pending：切到这个号、拉起客户端、点它自己的
+	// 「领取积分」。captcha 票据只能由客户端渲染进程内的 SDK 签发（2026-12-09 实测
+	// 外部 6 种环境出的票全被 1000201 拒），所以这条路是唯一能自动化的。
+	if s.cfg.CheckinViaClient {
+		cres, cerr := s.claimViaClient(ctx, a)
+		if cerr != nil {
+			out.Status = "pending"
+			out.Message = "客户端自动领取失败：" + cerr.Error()
+			return out
+		}
+		if cres.Status != clientclaim.StatusClaimed {
+			out.Status = "pending"
+			out.Message = "客户端未领取：" + cres.Detail
+			return out
+		}
+		// 按钮消失只说明客户端认为成功，仍以流水复核为准；流水有延迟时先记已签，
+		// 下一轮 CheckinStatus 会用流水再确认一次。
+		if okToday, _, e2 := s.up.DailyGrant(ctx, a); e2 == nil && okToday {
+			a.MarkCheckedIn()
+			_ = a.SaveAtomic()
+			out.Status = "ok"
+			out.Message = fmt.Sprintf("客户端领取成功（%d 秒），流水已确认到账", int(cres.Elapsed.Seconds()))
+			return out
+		}
+		a.MarkCheckedIn()
+		_ = a.SaveAtomic()
+		out.Status = "ok"
+		out.Message = fmt.Sprintf("客户端已点击领取（%d 秒），流水确认有延迟", int(cres.Elapsed.Seconds()))
+		return out
+	}
 	out.Status = "pending"
 	out.Message = "上游每日积分需主动领取：请在官方客户端点「领取积分」，领完回面板刷新"
 	return out
+}
+
+// clientClaimFunc 是「用官方客户端领一次每日积分」的签名，便于测试替换。
+type clientClaimFunc func(ctx context.Context, data auth.Data, opt clientclaim.Options) (clientclaim.Result, error)
+
+// claimViaClient 串行调用客户端领分。
+//
+// 锁必须覆盖 Stop → 写凭证 → 启动 → 点击全过程：中间任何一步被另一个账号
+// 插进来，都会让两边的凭证/进程互相覆盖（客户端只有一个 auth.json、一个实例）。
+func (s *Scheduler) claimViaClient(ctx context.Context, a *auth.Auth) (clientclaim.Result, error) {
+	claim := s.clientClaim
+	if claim == nil {
+		claim = clientclaim.ClaimDaily
+	}
+	s.clientMu.Lock()
+	defer s.clientMu.Unlock()
+
+	opt := clientclaim.Options{
+		ExePath: s.cfg.ClientPath,
+		Logf: func(format string, args ...any) {
+			log.Printf("INFO: [checkin-client] uid=%s "+format, append([]any{a.UID}, args...)...)
+		},
+	}
+
+	var res clientclaim.Result
+	var err error
+	for attempt := 0; attempt <= s.claimMaxRetries; attempt++ {
+		if attempt > 0 {
+			// 重试之间等 claimRetryDelay；仍在锁内，所以下一个账号继续等，
+			// 不会出现「重试的号还没好，下一个号已经开工」。
+			if !sleepCtx(ctx, s.claimRetryDelay) {
+				return res, err
+			}
+		}
+		res, err = claim(ctx, a.Snapshot(), opt)
+		if s.confirmCheckin(ctx, a) {
+			// 回读确认到账：客户端那一次可能超时/被滑块拦下，但流水已经有了。
+			if res.Status != clientclaim.StatusClaimed {
+				res.Status = clientclaim.StatusClaimed
+				res.Detail = "客户端未给出确认，但服务端流水已到账（回读确认）"
+			}
+			break
+		}
+		if err != nil || res.Status != clientclaim.StatusClaimed {
+			log.Printf("WARN: [checkin-client] uid=%s 第 %d 次领取未确认（status=%s，err=%v），%s",
+				a.UID, attempt+1, res.Status, err, s.retryHint(attempt))
+		}
+	}
+	// 锁还没放就停：停完才轮到下一个账号，这样两次「换号 + 重启 + 点击」
+	// 之间至少隔 CheckinGapMinSeconds。
+	s.pauseBetweenAccounts(ctx)
+	return res, err
+}
+
+// retryHint 只影响日志文案，避免把「最后一次」也写成「准备重试」。
+func (s *Scheduler) retryHint(attempt int) string {
+	if attempt >= s.claimMaxRetries {
+		return "重试次数已用尽，跳过该账号"
+	}
+	return fmt.Sprintf("%s 后重试", s.claimRetryDelay)
+}
+
+// confirmCheckin 回读一次服务端签到状态（当日 daily_grant 流水）。
+//
+// 为什么要回读：客户端点完按钮只代表「点到了」，2026-12-09 实测过滑块拦下后
+// 按钮消失但一分没到账。ClaimDaily 自己会查余额，但那是它内部的短暂等待，
+// 上游入账有延迟时会把「其实成功了」判成失败，于是这里再查一次流水。
+func (s *Scheduler) confirmCheckin(ctx context.Context, a *auth.Auth) bool {
+	if s.confirmClaimFn != nil {
+		return s.confirmClaimFn(ctx, a)
+	}
+	if s.up == nil {
+		return false
+	}
+	checked, _, err := s.up.CheckinStatus(ctx, a)
+	if err != nil {
+		log.Printf("WARN: [checkin-client] uid=%s 回读签到状态失败: %v", a.UID, err)
+		return false
+	}
+	return checked
+}
+
+// sleepCtx 睡 d，ctx 取消时提前返回 false。
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return true
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
+// pauseBetweenAccounts 在两个账号的客户端操作之间随机停 [min,max] 秒。
+func (s *Scheduler) pauseBetweenAccounts(ctx context.Context) {
+	cfg := s.Config()
+	lo, hi := cfg.CheckinGapMinSeconds, cfg.CheckinGapMaxSeconds
+	if hi <= 0 {
+		return
+	}
+	wait := time.Duration(lo) * time.Second
+	if hi > lo {
+		wait += time.Duration(rand.Intn(hi-lo+1)) * time.Second
+	}
+	if wait <= 0 {
+		return
+	}
+	sleepCtx(ctx, wait)
 }
 
 // deviceBindGrace 是「刚绑上设备」的宽限期。

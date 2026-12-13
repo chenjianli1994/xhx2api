@@ -732,7 +732,19 @@ table.grid tbody tr:last-child td { border-bottom: 0; }
 .switch:disabled { opacity: .55; cursor: default; }
 .switch:focus-visible { outline: 2px solid var(--accent-line); outline-offset: 2px; }
 
-.rowacts { display: flex; gap: 4px; flex-wrap: nowrap; }
+.rowacts { display: flex; gap: 3px; flex-wrap: nowrap; }
+/* 操作列图标按钮：十几个动作挤一列时，文字按钮会把行高顶高、把一屏能扫的账号数压低；
+   图标 + title/aria-label 更省地方，悬停仍能看到完整说明。 */
+.icon-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:26px;padding:0;
+  border:1px solid var(--line);background:transparent;color:var(--ink-2);border-radius:6px;cursor:pointer}
+.icon-btn:hover{background:var(--line-soft);color:var(--ink)}
+.icon-btn.danger{color:var(--bad)}
+.icon-btn.ok{color:var(--ok)}
+.icon-btn.ok:hover{background:var(--ok-soft);border-color:var(--ok)}
+.icon-btn.bad{color:var(--bad)}
+.icon-btn.bad:hover{background:var(--warn-soft);border-color:var(--bad)}
+.icon-btn.danger:hover{background:var(--warn-soft);border-color:var(--bad)}
+
 
 /* 状态列第二行的说明（冷却原因、上游报错原文）可以很长，不截断会溢到「在途」列
    把数字盖住。整行已带 title，所以这里只做单行省略。 */

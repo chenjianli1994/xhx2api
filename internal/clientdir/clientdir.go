@@ -100,12 +100,18 @@ func Locations(extra []string) []Location {
 	case "darwin":
 		if home != "" {
 			add(filepath.Join(home, "Library", "Application Support", "office-raccoon", "agent", "config", "auth.json"), SourceMacOS)
+			add(filepath.Join(home, ".office-raccoon", "agent", "config", "auth.json"), SourceMacOS)
 		}
 	case "windows":
 		for _, env := range []string{"APPDATA", "LOCALAPPDATA"} {
 			if base := os.Getenv(env); base != "" {
 				add(filepath.Join(base, "office-raccoon", "agent", "config", "auth.json"), SourceWindows)
 			}
+		}
+		// 1.3.x 起客户端把 userData 收到 ~/.office-raccoon（启动参数 --user-data-dir），
+		// 凭证跟着搬到那里；只扫 APPDATA 会让「扫描客户端」在这台机器上永远扫不到东西。
+		if home != "" {
+			add(filepath.Join(home, ".office-raccoon", "agent", "config", "auth.json"), SourceWindows)
 		}
 	default:
 		base := os.Getenv("XDG_CONFIG_HOME")
@@ -114,6 +120,9 @@ func Locations(extra []string) []Location {
 		}
 		if base != "" {
 			add(filepath.Join(base, "office-raccoon", "agent", "config", "auth.json"), SourceLinux)
+		}
+		if home != "" {
+			add(filepath.Join(home, ".office-raccoon", "agent", "config", "auth.json"), SourceLinux)
 		}
 	}
 	// 更早的独立 agent 目录（有些版本会把 auth.json 放这里）。

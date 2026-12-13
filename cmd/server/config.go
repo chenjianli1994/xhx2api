@@ -175,6 +175,14 @@ type Config struct {
 		NewAccountGraceDays int `json:"new_account_grace_days"`
 		// Concurrency 单轮任务并发账号数。
 		Concurrency int `json:"concurrency"`
+		// CheckinViaClient 开启后，签到不再只提示「去客户端领」，而是切号 +
+		// 驱动官方客户端点它自己的「领取积分」（会重启客户端，约 30 秒/号）。
+		// 票据只能由客户端渲染进程内的 SDK 签发，服务端复刻不了。
+		CheckinViaClient bool `json:"checkin_via_client"`
+	// CheckinGapMinSeconds / CheckinGapMaxSeconds 是「两个账号的客户端操作之间的间隔」。
+	// 0 表示不停；上限小于下限时以下限为准（由 scheduler.normalize 兜底）。
+	CheckinGapMinSeconds int `json:"checkin_gap_min_seconds"`
+	CheckinGapMaxSeconds int `json:"checkin_gap_max_seconds"`
 	} `json:"schedule"`
 
 	SessionSticky struct {
@@ -465,6 +473,8 @@ func defaults() *Config {
 	c.Schedule.BalanceRefreshMinutes = 5
 	c.Schedule.NewAccountGraceDays = 3
 	c.Schedule.Concurrency = 2
+	c.Schedule.CheckinGapMinSeconds = 20
+	c.Schedule.CheckinGapMaxSeconds = 30
 	c.SessionSticky.Enabled = true
 	c.SessionSticky.TTL = "30m"
 	c.SessionSticky.GCInterval = "5m"

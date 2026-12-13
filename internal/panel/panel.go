@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/rsfree/xhx2api/internal/auth"
+	"github.com/rsfree/xhx2api/internal/clientclaim"
 	"github.com/rsfree/xhx2api/internal/livecfg"
 	"github.com/rsfree/xhx2api/internal/pool"
 	"github.com/rsfree/xhx2api/internal/reqlog"
@@ -168,7 +169,6 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/login-client", p.withAuth(p.accountLoginClient))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/bind-device", p.withAuth(p.accountBindDevice))
 	p.mux.HandleFunc("POST /panel/api/accounts/bind-device-all", p.withAuth(p.accountsBindDeviceAll))
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/balance", p.withAuth(p.accountBalance))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/test", p.withAuth(p.accountTest))
 	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/bills", p.withAuth(p.accountBills))
 	p.mux.HandleFunc("GET /panel/api/points", p.withAuth(p.pointsOverview))
@@ -745,6 +745,7 @@ func (p *Panel) admit(w http.ResponseWriter, account *auth.Auth) {
 	}
 	// 已存在：沿用原文件路径，覆盖凭证（重新登录场景），但不丢可续期能力。
 	mergeExisting(account, p.cfg.Pool.AuthByUID(account.UID))
+	p.fillProfileIfMissing(account)
 	if err := account.Save(p.cfg.AuthDir); err != nil {
 		writeErr(w, http.StatusInternalServerError, "落盘失败: "+err.Error())
 		return
@@ -833,20 +834,78 @@ func (p *Panel) accountPriority(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "priority": payload.Priority})
 }
 
+// accountCheckin 是面板「签到」按钮：先查今天领没领，没领就交给官方客户端领取。
+//
+// 为什么不再走 scheduler.CheckinAccount：那个函数是给定时任务用的，它前面有一串
+// 「今天注册 → 次日发」「刚补绑 → 等宽限」「从未发过 → 无资格」的判定，最后才轮到
+// 客户端领取。用户在面板上点这个按钮，要的是「现在就领一次」，命中那些判定只会
+// 得到一句 pending 文案（2026-12-09 用户反馈「签到功能实际上是没用的」）。
+//
+// 每日 300 分必须在客户端里点「领取积分」（验证码票据只能由客户端渲染进程内的
+// 阿里云 SDK 签发，外部复刻 6 种环境全被 1000201 拒），所以这里的领取动作就是
+// 「写凭证 → 重启客户端 → 用 CDP 点它自己的领取按钮」。
+// claimDailyFn 是 clientclaim.ClaimDaily 的间接层：单测要能替换掉「重启客户端＋点按钮」
+// 这一段（那需要真 GUI），否则这条分支永远测不到。生产路径就是 ClaimDaily 本身。
+var claimDailyFn = clientclaim.ClaimDaily
 func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
-	if p.cfg.Scheduler == nil {
-		writeErr(w, http.StatusNotImplemented, "调度器未启用")
+	uid := r.PathValue("uid")
+	a := p.cfg.Pool.AuthByUID(uid)
+	if a == nil {
+		writeErr(w, http.StatusNotFound, "账号不存在: "+uid)
 		return
 	}
-	uid := r.PathValue("uid")
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	// 客户端启动 + 页面加载 + 点击 + 等按钮消失，整条链路最长约 2 分钟。
+	ctx, cancel := context.WithTimeout(r.Context(), 200*time.Second)
 	defer cancel()
-	outcome, err := p.cfg.Scheduler.CheckinOne(ctx, uid)
+
+	// 第一步：查今天领没领。查失败的号照样往下走（宁可多点一次，也别把没领的号漏掉）。
+	if checked, credits, cerr := p.cfg.Upstream.CheckinStatus(ctx, a); cerr == nil && checked {
+		if serr := a.SaveAtomic(); serr != nil {
+			log.Printf("WARN: 账号 %s 签到落盘失败: %v", uid, serr)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"uid": uid, "status": "already", "credits": credits,
+			"message": "今日积分已领取，无需重复操作",
+		})
+		return
+	}
+
+	// 第二步：未领 → 切到该号、拉起客户端、点它自己的「领取积分」。
+	res, err := claimDailyFn(ctx, a.Snapshot(), clientclaim.Options{
+		ExePath: p.cfg.ClientPath,
+		Logf: func(format string, args ...any) {
+			if p.cfg.Logs != nil {
+				p.cfg.Logs.Add("[checkin-client] " + fmt.Sprintf(format, args...))
+			}
+		},
+	})
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, outcome)
+	out := map[string]any{
+		"uid": uid, "status": res.Status, "detail": res.Detail,
+		"client_path": res.Exe, "debug_port": res.Port, "killed": res.Killed,
+		"backup": res.Backup, "elapsed_seconds": int(res.Elapsed.Seconds()),
+	}
+	if res.Status == clientclaim.StatusClaimed {
+		// 用流水复核：按钮消失只是客户端侧的现象，到没到账以 bills 为准。
+		if today, _, e := p.cfg.Upstream.DailyGrant(ctx, a); e == nil && today {
+			out["message"] = "客户端领取成功，流水已确认到账"
+		} else {
+			out["message"] = "客户端已点击领取，流水确认有延迟（稍后刷新余额即可看到）"
+		}
+		a.MarkCheckedIn()
+		if serr := a.SaveAtomic(); serr != nil {
+			log.Printf("WARN: 账号 %s 签到落盘失败: %v", uid, serr)
+		}
+	} else {
+		out["message"] = res.Detail
+	}
+	if p.cfg.Logs != nil {
+		p.cfg.Logs.Add("签到（客户端领取）：" + uid + " → " + res.Status)
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // accountBindDevice 给单个账号补绑可信设备。
@@ -910,7 +969,11 @@ func (p *Panel) accountProfile(w http.ResponseWriter, r *http.Request) {
 		if !prof.CreatedAt.IsZero() {
 			d.RegisterAt = prof.CreatedAt.Format(time.RFC3339)
 		}
-		if prof.DeviceState != "" {
+		// 只用「确实绑上了 / 本地还没查过」去写，绝不用「这次查询没带设备」回退：
+		// user_info 的设备态是按本次请求的会话判的，我们这一发不带 X-Client-Device-ID，
+		// 上游就回 unbound —— 拿它覆盖本地 bound 会把已绑号刷成未绑（2026-12-09 实测
+		// 8299378 被 profile 一次打成 unbound，随后签到会误走「未绑」分支）。
+		if prof.DeviceState != "" && (prof.DeviceState == "bound" || d.DeviceBound == "") {
 			d.DeviceBound = prof.DeviceState
 		}
 		d.DeviceCheckedAt = time.Now().Format(time.RFC3339)
@@ -1023,22 +1086,6 @@ func deviceBindNote(deviceID string) string {
 	return ""
 }
 
-func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
-	if p.cfg.Scheduler == nil {
-		writeErr(w, http.StatusNotImplemented, "调度器未启用")
-		return
-	}
-	uid := r.PathValue("uid")
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-	usageInfo, err := p.cfg.Scheduler.RefreshOne(ctx, uid)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, usageInfo)
-}
-
 func (p *Panel) accountBills(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	a := p.cfg.Pool.AuthByUID(uid)
@@ -1074,7 +1121,9 @@ func (p *Panel) checkinAll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "调度器未启用")
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	// 30 分钟：单号最坏是「4 次尝试 × 27 秒 + 3 次 30 秒重试 + 间隔」≈ 3.5 分钟，
+	// 5 个号全失败也要能跑完（2026-12-11 加重试后从 10 分钟放宽）。
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 	writeJSON(w, http.StatusOK, p.cfg.Scheduler.CheckinAll(ctx))
 }
@@ -1266,6 +1315,10 @@ func (p *Panel) admitQuiet(account *auth.Auth) error {
 		return errors.New("无法确定账号 uid")
 	}
 	mergeExisting(account, p.cfg.Pool.AuthByUID(account.UID))
+	// 导入路径（客户端目录扫描、粘贴 token、只给 refresh_token）手里只有票，
+	// 手机号与注册时间只在 user_info 里。不在这里补一次，新导入的号在面板上
+	// 就只剩 uid/nickname，人根本认不出加的是哪个号（2026-12-09 用户反馈 8344287）。
+	p.fillProfileIfMissing(account)
 	if err := account.Save(p.cfg.AuthDir); err != nil {
 		return err
 	}
@@ -1273,6 +1326,37 @@ func (p *Panel) admitQuiet(account *auth.Auth) error {
 	log.Printf("[panel] 登录入池 %s（%s）", account.Nickname, account.UID)
 	p.claimWelcome(account)
 	return nil
+}
+
+// fillProfileIfMissing 在入池时补齐手机号与注册时间。
+//
+// 为什么必须有：user_info 是手机号的唯一来源，而三条导入路径（客户端目录扫描、
+// 粘贴 token、只给 refresh_token）都不会主动查它；少了这一步，面板账号列只剩
+// uid/nickname。失败只记日志、不阻塞入池——票是能用的，资料补不齐不该让人加不进来。
+func (p *Panel) fillProfileIfMissing(account *auth.Auth) {
+	if account == nil || account.Phone != "" || account.JWT() == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	prof, err := p.cfg.Upstream.FetchProfile(ctx, account.JWT())
+	if err != nil {
+		log.Printf("WARN: 账号 %s 入池时补资料失败: %v", account.UID, err)
+		return
+	}
+	account.Apply(func(d *auth.Data) {
+		if prof.Phone != "" {
+			d.Phone = prof.Phone
+		}
+		// IAM 票的 user_info 会把 name 回成 pu-…（内部主体 id），
+		// 拿真实昵称把它换回来，否则面板上这一行根本看不出是谁。
+		if prof.Name != "" && (d.Nickname == "" || strings.HasPrefix(d.Nickname, "pu-")) {
+			d.Nickname = prof.Name
+		}
+		if prof.CreatedAt != "" && d.RegisterAt == "" {
+			d.RegisterAt = prof.CreatedAt
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------
