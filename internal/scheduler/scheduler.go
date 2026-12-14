@@ -46,9 +46,12 @@ type Config struct {
 	BalanceRefreshEnabled bool
 	// BalanceRefreshMinutes 余额刷新周期（分钟），<=0 时回落到 5。
 	BalanceRefreshMinutes int
-	// IncludeDisabled 让保号类任务对已禁用账号也执行。
+	// IncludeDisabled 让保活/刷余额对已禁用账号也执行。
 	// 语义：面板「禁用」= 不参与选号，不等于「停止保号」——被禁用的号仍然需要
-	// 签到与续期，否则解禁时额度已清零、token 已过期。
+	// 续期，否则解禁时 token 已过期。
+	//
+	// 签到不看这个开关（2026-12-14 起恒执行）：每日积分是账号的钱，禁用期间
+	// 漏一天就永久少 300 分，解禁时额度已清零。见 checkinAll 的注释。
 	IncludeDisabled bool
 	// NewAccountGraceDays 新号静默期（天）：进池 N 天内的号只做保号动作。
 	NewAccountGraceDays int
@@ -76,6 +79,9 @@ type CreditHook interface {
 	AddIncome(uid, account string, credits float64, at time.Time)
 	// NoteBalance 每次都收真实余额采样，面板「今日积分」用它算真实扣分。
 	NoteBalance(uid, account string, balance float64, at time.Time)
+	// NoteBillsSpent 收「上游今日消费流水合计」：余额差在采样错位时会低估，
+	// 流水是流量口径，两者由面板取大（见 usage.AccountDay.SpendReal）。
+	NoteBillsSpent(uid, account string, spent float64, at time.Time)
 }
 
 // Scheduler 是周期任务执行器。
@@ -188,6 +194,40 @@ func (s *Scheduler) noteCredits(uid string, credits int64) {
 	}
 	if h != nil {
 		h.AddIncome(uid, account, float64(credits-prev), now)
+	}
+}
+
+// noteBillsSpent 拉一次上游流水，把「今天消费了多少分」记进按天表。
+//
+// 为什么必须单独拉流水：余额差在「收入记账与余额采样错位」时会把消耗抵消掉
+// （2026-12-13 实测 8299378：今天领 300、真实扣 40，面板显示耗 0）。流水是
+// 流量口径，不受采样时刻影响。代价是每号每次余额刷新多一个请求（默认 6 小时）。
+func (s *Scheduler) noteBillsSpent(ctx context.Context, uid string, a *auth.Auth) {
+	rows, err := s.up.RecentBills(ctx, a, 100)
+	if err != nil {
+		log.Printf("WARN: [scheduler] %s 拉流水统计今日消耗失败: %v", uid, err)
+		return
+	}
+	account := uid
+	if e, ok := s.pool.Get(uid); ok && e.Nickname != "" {
+		account = e.Nickname
+	}
+	today := time.Now().In(shanghai()).Format("2006-01-02")
+	spent := 0.0
+	for _, row := range rows {
+		if row.Points >= 0 || len(row.CreatedAt) < 10 {
+			continue
+		}
+		if row.CreatedAt[:10] != today {
+			continue
+		}
+		spent += float64(-row.Points)
+	}
+	s.hookMu.RLock()
+	h := s.hook
+	s.hookMu.RUnlock()
+	if h != nil {
+		h.NoteBillsSpent(uid, account, spent, time.Now())
 	}
 }
 
@@ -691,16 +731,12 @@ func (s *Scheduler) checkinAll(ctx context.Context) JobResult {
 				if ctx.Err() != nil {
 					return
 				}
-				entry, ok := s.pool.Get(uid)
-				if !ok {
-					continue
-				}
-				if entry.Disabled && !cfg.IncludeDisabled {
-					mu.Lock()
-					result.Skipped++
-					mu.Unlock()
-					continue
-				}
+				// 签到**不看** Disabled / IncludeDisabled：面板「禁用」只表示
+				// 不参与选号，签到是拿每日积分的保号动作。漏签不能补领——
+				// 禁用期间每天少 300 分，解禁时额度已经归零，用户还得手动去
+				// 客户端点一遍（2026-12-14 用户明确要求「无论是否禁用都要签到」）。
+				// 保活与刷余额仍然受 IncludeDisabled 控制，两者口径不同：
+				// 续期停掉只是票据不动，签到停掉是真金白银的损失。
 				a := s.pool.AuthByUID(uid)
 				if a == nil {
 					continue
@@ -857,6 +893,7 @@ func (s *Scheduler) RefreshBalances(ctx context.Context) JobResult {
 		}
 		result.OK++
 		s.noteCredits(uid, usage.Remain)
+		s.noteBillsSpent(ctx, uid, a)
 		s.pool.NoteCreditExpiry(uid, usage.Expire, usage.ExpirePoints)
 		s.pool.Update(uid, func(st *pool.State) {
 			st.CreditAt = time.Now().Format(time.RFC3339)
@@ -887,6 +924,7 @@ func (s *Scheduler) RefreshOne(ctx context.Context, uid string) (upstream.EntUsa
 		return usage, err
 	}
 	s.noteCredits(uid, usage.Remain)
+	s.noteBillsSpent(ctx, uid, a)
 	s.pool.NoteCreditExpiry(uid, usage.Expire, usage.ExpirePoints)
 	s.pool.Update(uid, func(st *pool.State) { st.CreditAt = time.Now().Format(time.RFC3339) })
 	_ = a.SaveAtomic()

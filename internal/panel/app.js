@@ -520,7 +520,7 @@
     const income = a.today_income || 0;
     const parts = [
       real
-        ? `今天真实消耗 ${fmtInt(spent)}（开盘后到账收入已剥离，只算余额净掉的部分${a.today_spent_from ? `，自 ${a.today_spent_from} 起算` : ""}）`
+        ? `今天真实消耗 ${fmtInt(spent)}（优先取上游今日消费流水，每 6 小时刷新；流水拉不到时用余额差反推${a.today_spent_from ? `，余额自 ${a.today_spent_from} 起算` : ""}）`
         : `今天消耗 ${fmtInt(spent)}（估算：token × 假设单价，尚未取到余额采样）`,
       `签到/礼包到账 ${fmtInt(income)}`,
       `净增 ${fmtNet(a)}`,
@@ -951,7 +951,10 @@
       ["签到做什么", "观测当日 daily_grant 是否到账（发放由上游按天触发，时点不固定）"],
       ["保活时点", ((cfg.KeepaliveHours || []).length >= 24 ? "每小时" : (cfg.KeepaliveHours || []).map((h) => h + ":00").join(" / ")) + (cfg.KeepaliveEnabled ? "" : "（已关闭）")],
       ["余额刷新", (cfg.BalanceRefreshMinutes || 0) + " 分钟一次"],
-      ["含已禁用账号", cfg.IncludeDisabled ? "是" : "否"],
+      // 签到与保活/刷余额的覆盖口径不同：禁用只表示不参与选号，签到是拿每日
+      // 积分的动作，禁用号漏一天就永久少 300 分（解禁时额度已清零）。
+      ["签到范围", "全部账号（含已禁用）"],
+      ["含已禁用账号（保活/刷余额）", cfg.IncludeDisabled ? "是" : "否"],
       ["新号静默期", (cfg.NewAccountGraceDays || 0) + " 天"],
     ];
     const resultRows = Object.keys(results).map((job) => {

@@ -111,6 +111,14 @@ type AccountDay struct {
 	// 单独记在按天表里而不是复用 AccountStat.LastUsed：后者是跨天的，
 	// 「今天还没调过」和「三天前调过」在按天视角下都是空，混用会显示错。
 	LastAt time.Time `json:"last_at,omitempty"`
+	// SpentBills / BillsAt 是「上游今日消费流水合计」的缓存。
+	//
+	// 为什么不能只靠余额差：SpendReal 用「收入差 − 余额差」，两个采样时刻错开时
+	// 会互相抵消。2026-12-13 实测 8299378：今天领 300、真实扣 40，余额差算出
+	// −260（领分记账与余额采样错位），钳零后消耗恒为 0，面板一直显示「耗 0」。
+	// 流水是流量口径，与采样时刻无关，用它兜底才准。
+	SpentBills float64   `json:"spent_bills,omitempty"`
+	BillsAt    time.Time `json:"bills_at,omitempty"`
 }
 
 // Spent 返回余额下降量（正 = 扣分，负 = 当天净涨）；没有余额采样时为 0。
@@ -150,7 +158,11 @@ func (d AccountDay) NetChange() float64 {
 // 结果钳到 0：流水的到账时刻与余额采样时刻不可能严格同源，低个几分钱时
 // 会算出负消耗，那没有意义。
 func (d AccountDay) SpendReal() (float64, bool) {
+	fromBills, hasBills := d.spendFromBills()
 	if !d.HasBalance() {
+		if hasBills {
+			return fromBills, true
+		}
 		return Round2(d.Credits), false
 	}
 	income := d.Income - d.IncomeAtOpen
@@ -158,7 +170,21 @@ func (d AccountDay) SpendReal() (float64, bool) {
 	if spend < 0 {
 		spend = 0
 	}
-	return Round2(spend), true
+	spend = Round2(spend)
+	// 两个来源取大：余额差在「收入记账与余额采样错位」时会低估（甚至钳成 0），
+	// 流水在「一天超过 100 条消费」时会低估（窗口只有 100 条）。谁更接近真实取谁。
+	if hasBills && fromBills > spend {
+		spend = fromBills
+	}
+	return spend, true
+}
+
+// spendFromBills 返回缓存的今日消费合计（未采样或已过期时 has=false）。
+func (d AccountDay) spendFromBills() (float64, bool) {
+	if d.BillsAt.IsZero() || time.Since(d.BillsAt) > billsFreshWindow {
+		return 0, false
+	}
+	return Round2(d.SpentBills), true
 }
 
 // HasBalance 表示当天有真实余额采样。
@@ -166,6 +192,12 @@ func (d AccountDay) HasBalance() bool { return d.BalanceOpen > 0 }
 
 // Net 是当天净增（收入 - 消耗）。
 func (d AccountDay) Net() float64 { return Round2(d.Income - d.Credits) }
+
+// billsFreshWindow 是「今日消费流水」缓存的保鲜期。
+//
+// 与余额刷新周期（默认 6 小时）对齐：超过它就认为这份合计过期，宁可回退到
+// 余额差，也不拿半天前的数字冒充当前消耗。
+const billsFreshWindow = 6 * time.Hour
 
 // Round2 保留两位小数：积分是整数分，估算值带一长串小数只会让表格难读。
 func Round2(v float64) float64 { return math.Round(v*100) / 100 }
@@ -383,6 +415,27 @@ func (r *Recorder) NoteBalance(uid, account string, balance float64, at time.Tim
 	}
 	ad.BalanceAt = balance
 	ad.BalanceTime = at
+	r.dirty = true
+}
+
+// NoteBillsSpent 记一次「上游今日消费流水合计」的采样。
+//
+// 与 NoteBalance 分开存：余额是存量、流水是流量，两者的误差方向不同（余额差会
+// 因采样时刻错位而低估，流水会因 100 条窗口打满而低估），面板需要同时拿到才能
+// 取大，见 SpendReal。
+func (r *Recorder) NoteBillsSpent(uid, account string, spent float64, at time.Time) {
+	if r == nil || uid == "" || spent < 0 {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	day := dayKey(at)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ad := r.accountDayLocked(day, uid, account)
+	ad.SpentBills = spent
+	ad.BillsAt = at
 	r.dirty = true
 }
 
@@ -608,7 +661,11 @@ func (r *Recorder) load() error {
 			// 余额差就凭空多出一笔消耗。存量数据已经无法区分到账与开盘的先后，
 			// 只能保守地全部当作开盘前（消耗算少，不会虚高）；写回后不为 0，
 			// 因此这条迁移只对升级当天的旧记录生效一次。
-			if d.IncomeAtOpen == 0 && d.Income > 0 && d.HasBalance() {
+			// 必须同时满足「没有开盘时刻」：新记录一定有 BalanceOpenAt，此时
+			// IncomeAtOpen=0 是真实值（开盘时确实还没到账），不能拉平成当前收入。
+			// 2026-12-13 踩过：重启后这条把 IncomeAtOpen 从 0 改成 300，导致
+			// 收入差恒 0、余额差为涨，消耗被钳成 0。
+			if d.IncomeAtOpen == 0 && d.Income > 0 && d.HasBalance() && d.BalanceOpenAt.IsZero() {
 				d.IncomeAtOpen = d.Income
 			}
 		}

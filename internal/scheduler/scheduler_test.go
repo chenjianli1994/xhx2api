@@ -227,6 +227,42 @@ func TestCheckinUnboundCountedAsSkipped(t *testing.T) {
 	}
 }
 
+// 禁用只表示不参与选号：签到必须照跑。
+//
+// 禁用号漏签不能补领（每日分按天发、过了就没了），解禁时额度已经清零，
+// 用户还得手动去客户端点一遍。IncludeDisabled 保持 false 是为了验证签到
+// 不再依赖这个开关——它只该控制保活/刷余额。
+func TestCheckinAllRunsForDisabledAccount(t *testing.T) {
+	up := fakeUpstream(t, fakeOpts{bound: map[string]bool{"2008": true}})
+	s, p := newScheduler(t, up, "2008")
+	if !p.SetDisabled("2008", true) {
+		t.Fatal("账号应在池内，SetDisabled 却返回 false")
+	}
+
+	result := s.CheckinAll(context.Background())
+	if len(result.Details) != 1 || !strings.Contains(result.Details[0], "2008") {
+		t.Fatalf("禁用号没进签到轮次：%+v", result)
+	}
+	// 桩的 bills 里从来没有 daily_grant：老号 + 已绑设备应判 ineligible，
+	// 证明真跑到了「查设备态 + 查流水」，不是只数了个跳过。
+	if !strings.Contains(result.Details[0], "ineligible") {
+		t.Fatalf("禁用号的签到结论应与启用号一致，实得 %q", result.Details[0])
+	}
+}
+
+// 与签到相反：保活仍按 IncludeDisabled 跳过禁用号。两个口径不能一起改，
+// 否则「禁用」会连续期也停掉，解禁时票据已经过期。
+func TestKeepaliveSkipsDisabledByDefault(t *testing.T) {
+	up := upstream.New()
+	s, p := newScheduler(t, up, "2009")
+	p.SetDisabled("2009", true)
+
+	res := s.KeepaliveAll(context.Background())
+	if res.Skipped != 1 || len(res.Details) != 0 {
+		t.Fatalf("默认配置下禁用号应直接跳过保活（不查票据）：%+v", res)
+	}
+}
+
 // 设备态查不到（user_info 500、本地又没有缓存）：只能报待定。
 // 把「问不到」说成「无资格」就是拿猜测当结论——宁可下一轮再试。
 func TestCheckinDeviceUnknownStaysPending(t *testing.T) {

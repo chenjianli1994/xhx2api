@@ -19,9 +19,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"sync"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rsfree/xhx2api/internal/auth"
@@ -209,8 +209,10 @@ func claimDailyLocked(ctx context.Context, d auth.Data, opt Options) (Result, er
 	//
 	// 实测（2026-12-09）：弹一次滑块后把弹窗关掉、再点一次，往往就无感直通了
 	// （PoC 第一次弹滑块、删掉重试即出票并到账）。所以这里做成有限重试：每次被
-	// 拦都关窗重点，最多 3 次；3 次都拦才判定需要人工拖滑块——不要一次失败就放弃，
-	// 那正是「有时候验证过不了」的来源。
+	// 拦都关窗重点，最多 3 次——不要一次失败就放弃，那正是「有时候验证过不了」的来源。
+	//
+	// 2026-12-14 起多了一步：拦下的第一反应是自动把滑块拖过去（solveCaptchaSlider）。
+	// 实测拖过去就能出票到账，只有拖不过（阿里云判失败、滑块复位）才关窗重试。
 	const claimClickAttempts = 3
 	captchaBlocked := 0
 	missed := 0
@@ -239,25 +241,22 @@ func claimDailyLocked(ctx context.Context, d auth.Data, opt Options) (Result, er
 			return res, perr
 		}
 		if !pt.Hit {
-			// 点击是按坐标投递的：被模态框盖住时，事件落在盖住它的那一层上。
-			// 2026-12-10 实测：客户端启动时的提示弹窗就是这么被「点掉」的，领取按钮
-			// 一次都没被点到，而页面没有任何报错、外层还以为点过了。
-			// 因此先关掉遮挡再重新定位；仍被盖住就明确报错，不做盲点。
+			// 坐标点不可用：被弹窗 / 活动卡片盖住。先试着关掉遮挡物（只认
+			// 「我知道了 / 跳过」这类关闭文案，不碰业务按钮），关掉后重新定位。
+			// 关不掉的也不报错——clickClaimButton 会改用元素 click，它不受遮挡影响，
+			// 而按坐标硬点正是「点到下面那个活动去」的原因。
 			if closed := conn.dismissPopup(); closed != "" {
-				opt.Logf("「领取积分」被 %s 盖住，已关闭弹窗（%s），重新定位", pt.Blocker, closed)
+				opt.Logf("「领取积分」被 %s 盖住，已关闭弹窗（%s），重新定位", blockerName(pt.Blocker), closed)
 				rect, werr = waitStableButton(ctx, conn, 15*time.Second)
 				if werr != nil {
 					return res, werr
 				}
+				if strings.TrimSpace(rect) == "" {
+					break
+				}
 				if pt, perr = parseClaimButton(rect); perr != nil {
 					return res, perr
 				}
-			}
-			if !pt.Hit {
-				res.Status = StatusStuck
-				res.Detail = fmt.Sprintf("「领取积分」被 %s 盖住，点击落不到按钮上，请先关掉客户端页面上的弹窗", pt.Blocker)
-				res.Elapsed = time.Since(start)
-				return res, nil
 			}
 		}
 		clicked, cerr := clickClaimButton(ctx, conn, &opt, pt)
@@ -292,6 +291,27 @@ func claimDailyLocked(ctx context.Context, d auth.Data, opt Options) (Result, er
 		if done {
 			return res, nil
 		}
+		if blocked {
+			// 弹窗出现了：先自己把滑块拖过去（2026-12-14 起不再是「只能人工拖」）。
+			// 拖过之后弹窗关闭、按钮回到「领取中」，领取还在跑，所以要继续等结果，
+			// 绝不能把这一次当成失败再点一遍——重复点击会撞上游 claim_busy。
+			solved, serr := conn.solveCaptchaSlider()
+			if serr != nil {
+				opt.Logf("自动拖滑块出错: %v", serr)
+			}
+			if solved {
+				opt.Logf("第 %d 次点击弹出阿里云滑块，已自动拖动通过，继续等到账", attempt)
+				blocked, done = waitClaimResult(ctx, conn, &opt, d, before, baselineOK, start, &res)
+				if done {
+					return res, nil
+				}
+				if !blocked {
+					break
+				}
+			} else if serr == nil {
+				opt.Logf("第 %d 次点击弹出阿里云滑块，自动拖动没通过", attempt)
+			}
+		}
 		if !blocked {
 			// 没弹验证码、也没等到到账：说明不是「验证过不了」，而是别的原因（网络慢、
 			// 上游处理中）。这时候绝不能重复点击——上游对同一 claim_token 的并发会回
@@ -302,7 +322,7 @@ func claimDailyLocked(ctx context.Context, d auth.Data, opt Options) (Result, er
 		if derr := conn.dismissCaptcha(); derr != nil {
 			opt.Logf("关闭人机验证弹窗失败: %v", derr)
 		} else {
-			opt.Logf("第 %d 次点击被阿里云人机验证拦下，弹窗已关闭，稍后重试", attempt)
+			opt.Logf("第 %d 次点击被阿里云人机验证拦下（自动拖动未通过），弹窗已关闭，稍后重试", attempt)
 		}
 		select {
 		case <-ctx.Done():
@@ -314,7 +334,7 @@ func claimDailyLocked(ctx context.Context, d auth.Data, opt Options) (Result, er
 	res.Elapsed = time.Since(start)
 	if captchaBlocked > 0 {
 		res.Status = StatusStuck
-		res.Detail = fmt.Sprintf("连续 %d 次点击都弹出阿里云人机验证（滑块），命令行走不过这一步；请到客户端手动拖一次滑块完成领取", captchaBlocked)
+		res.Detail = fmt.Sprintf("连续 %d 次点击都弹出阿里云人机验证（滑块），自动拖动未通过；请到客户端手动拖一次滑块完成领取", captchaBlocked)
 	} else if missed > 0 {
 		res.Status = StatusStuck
 		res.Detail = fmt.Sprintf("连续 %d 次点击都没打到「领取积分」上（按钮位置在等待期间被挤走），请到客户端手动点一次", missed)
@@ -386,6 +406,7 @@ func waitClaimResult(ctx context.Context, conn *cdpConn, opt *Options, d auth.Da
 	}
 	return blocked, false
 }
+
 // dailyPoints 读该账号当前「每日积分」余额，用作到账判断的基线/结果。
 //
 // 用 daily_points 而不是 available_points：后者混了奖励积分与消耗，
@@ -505,57 +526,132 @@ func parseClaimButton(s string) (claimButton, error) {
 	return cb, nil
 }
 
-// clickClaimButton 点一次「领取积分」，并确认这一下真的打在按钮上。
+// clickClaimButton 点一次「领取积分」。
 //
-// 只认副作用（领取中 / 验证码弹窗 / 已领取 / 按钮消失），不认「点到了哪个元素」：
-// 页面在等按钮的这几秒里会变——按钮先渲染出来，随后活动卡片插到同一位置把按钮
-// 整体挤走。点击刹那的坐标、以及坐标处最上层是谁，都可能已经过期。
+// 三条规则，都是踩出来的：
 //
-// 坐标点空时再补一次对元素派发的合成 click：按钮被挤走或被盖住时坐标无效，
-// 但元素还在 DOM 里，「领取积分」是 React 的普通按钮，合成点击能命中它的 onClick。
+//  1. **点击前重新取一次坐标与命中**。传进来的 pt 可能是几百毫秒前的快照，而
+//     活动卡片、公告会在这段时间插进同一条位置——按旧坐标点下去就点到了卡片上的
+//     「立即参与」，客户端直接跳到活动页（2026-12-14 用户反馈「经常点到下面那个
+//     活动去」）。claimButtonJS 每次都重新 scrollIntoView + 取 rect，成本只有几毫秒。
+//  2. **被盖住（Hit=false）绝不按坐标点**。坐标事件是按点投递的，会落在盖住按钮的
+//     那一层上；「领取积分」是普通 React 按钮，元素 click 能被它的 onClick 收到，
+//     且与布局无关。代价是不带 user gesture，但领取请求本身不要求手势，滑块弹窗
+//     由服务端返回触发。
+//  3. **点完要能识别「点错并跳页」**。按钮消失既可能是进入「领取中」，也可能是页面
+//     被导航走了；用点击前后的地址区分，后者立刻 history.back() 回退，交给上层重新
+//     定位，绝不把「跳走了」当成「领取成功」。
 func clickClaimButton(ctx context.Context, conn *cdpConn, opt *Options, pt claimButton) (bool, error) {
+	if fresh, err := conn.evalString(claimButtonJS); err == nil && strings.TrimSpace(fresh) != "" {
+		if np, perr := parseClaimButton(fresh); perr == nil {
+			pt = np
+		}
+	}
+	beforeURL := conn.currentURL()
+
+	if !pt.Hit {
+		ok, err := conn.clickByElement()
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, nil
+		}
+		opt.Logf("「领取积分」被 %s 盖住，改用元素点击（坐标点击会落到盖住它的那一层上）", blockerName(pt.Blocker))
+		return claimReaction(ctx, conn, opt, beforeURL)
+	}
+
 	if err := conn.clickPoint(pt.X, pt.Y); err != nil {
 		return false, err
 	}
-	reacted, err := waitClaimReaction(ctx, conn, claimReactionRounds)
-	if err != nil {
-		return false, err
+	ok, err := claimReaction(ctx, conn, opt, beforeURL)
+	if err != nil || ok {
+		return ok, err
 	}
-	if reacted {
-		return true, nil
+	// 坐标点击没反应：按钮在被点的那一瞬被挤走或被盖住，换元素 click 再试一次。
+	// 「领取积分」是 React 的普通按钮，合成点击能命中它的 onClick。
+	found, eerr := conn.clickByElement()
+	if eerr != nil {
+		return false, eerr
 	}
-	ok, err := conn.clickByElement()
-	if err != nil {
-		return false, err
-	}
-	if !ok {
+	if !found {
 		return false, nil
 	}
-	opt.Logf("坐标点击没打中按钮，改用元素点击（按钮位置在等待期间发生了变化）")
-	return waitClaimReaction(ctx, conn, claimReactionRounds)
+	opt.Logf("坐标点击没有打中按钮，改用元素点击（按钮位置在点击瞬间发生了变化）")
+	return claimReaction(ctx, conn, opt, beforeURL)
+}
+
+// claimReaction 等一次点击的后果，并在「点错跳页」时回退。
+func claimReaction(ctx context.Context, conn *cdpConn, opt *Options, beforeURL string) (bool, error) {
+	reacted, navigated, err := waitClaimReaction(ctx, conn, claimReactionRounds, beforeURL)
+	if err != nil {
+		return false, err
+	}
+	if navigated {
+		opt.Logf("这一下点到了别的元素上（页面被导航到 %s），已回退，重新定位按钮", conn.currentURL())
+		conn.goBack()
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(600 * time.Millisecond):
+		}
+		return false, nil
+	}
+	return reacted, nil
+}
+
+// blockerName 给遮挡元素起个能对上日志的名字。
+func blockerName(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return "未知元素"
+	}
+	return raw
 }
 
 // claimReactionRounds × 120ms 是「判定落空」的窗口：太短会把服务端处理慢误判成
 // 落空、接着多打一次（可能撞 claim_busy），太长则真的要白等 60 秒。
 const claimReactionRounds = 12
 
+// goneMeansNavigated 判断「按钮消失」是页面被导航走，还是正常进入领取态。
+//
+// 两个地址都拿得到才比较：CDP 偶发读不到 location（页面正在导航），读不到就按
+// 「没导航」处理——宁可少回退一次，也不能把真正的领取中误判成点错而 back 掉。
+func goneMeansNavigated(beforeURL, currentURL string) bool {
+	if beforeURL == "" || currentURL == "" {
+		return false
+	}
+	return beforeURL != currentURL
+}
+
 // waitClaimReaction 在窗口内看页面有没有进入领取态。
-func waitClaimReaction(ctx context.Context, conn *cdpConn, rounds int) (bool, error) {
+//
+// 返回 (是否进入领取态, 是否被导航到别的页面)。`gone` 必须靠地址区分：按钮消失
+// 通常是进入「领取中」，但点到活动卡片时页面同样会找不到按钮，把它当成成功会让
+// 后续 60 秒空等到超时、报「已点击但没到账」——这正是「点到活动去」难以排查的原因。
+func waitClaimReaction(ctx context.Context, conn *cdpConn, rounds int, beforeURL string) (bool, bool, error) {
 	for i := 0; i < rounds; i++ {
 		select {
 		case <-ctx.Done():
-			return false, ctx.Err()
+			return false, false, ctx.Err()
 		case <-time.After(120 * time.Millisecond):
 		}
 		st, err := conn.evalString(claimAfterClickJS)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
-		if s := strings.TrimSpace(st); s != "" && s != "idle" {
-			return true, nil
+		switch s := strings.TrimSpace(st); s {
+		case "", "idle":
+			continue
+		case "gone":
+			if goneMeansNavigated(beforeURL, conn.currentURL()) {
+				return false, true, nil
+			}
+			return true, false, nil
+		default:
+			return true, false, nil
 		}
 	}
-	return false, nil
+	return false, false, nil
 }
 
 // waitStableButton 在 waitClaimButton 之上再要求「坐标连续两次一致」才返回。

@@ -246,7 +246,7 @@ func TestLoadBackfillsIncomeAtOpen(t *testing.T) {
 	d := rec.accountDayLocked(dayKey(now), "u1", "号一")
 	d.Income = 9300
 	d.BalanceOpen = 18000
-	d.BalanceOpenAt = now
+	// 旧版本记录没有 BalanceOpenAt，迁移才允许把 IncomeAtOpen 拉平成当前收入。
 	d.BalanceAt = 18000
 	rec.dirty = true
 	if err := rec.Flush(); err != nil {
@@ -270,7 +270,8 @@ func TestRecordTracksTodayLastAt(t *testing.T) {
 	rec := New(filepath.Join(t.TempDir(), "usage.json"))
 	// 显式用东八区：测试机 TZ 是 UTC 时，time.Local 会把日界算错。
 	cst := time.FixedZone("CST", 8*3600)
-	base := time.Date(2026, 12, 8, 10, 0, 0, 0, cst)
+	n := time.Now()
+	base := time.Date(n.Year(), n.Month(), n.Day(), 10, 0, 0, 0, cst)
 	rec.Record(Event{Time: base, UID: "u1", Account: "号一", Total: 10})
 	rec.Record(Event{Time: base.Add(3 * time.Minute), UID: "u1", Account: "号一", Total: 10})
 	rec.Record(Event{Time: base.Add(time.Minute), UID: "u1", Account: "号一", Total: 10})
@@ -306,3 +307,55 @@ func TestLastAtIsPerDay(t *testing.T) {
 	}
 }
 
+// 有开盘时刻的新记录，重启时不能把 IncomeAtOpen 拉平：开盘时确实还没到账，
+// 拉平会让「收入差」恒为 0，而余额差是涨的，消耗被钳成 0（2026-12-13 线上现象）。
+func TestLoadKeepsIncomeAtOpenWhenOpenAtPresent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.json")
+	rec := New(path)
+	now := time.Now()
+	d := rec.accountDayLocked(dayKey(now), "u1", "号一")
+	d.Income = 300
+	d.BalanceOpen = 18087
+	d.BalanceOpenAt = now
+	d.BalanceAt = 18347
+	rec.dirty = true
+	if err := rec.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if got := New(path).TodayByUID()["u1"]; got.IncomeAtOpen != 0 {
+		t.Fatalf("IncomeAtOpen = %v, want 0（有开盘时刻的记录不该被拉平）", got.IncomeAtOpen)
+	}
+}
+
+// 余额差被「收入记账与采样错位」抵消时，用上游流水兜底。
+func TestSpendRealPrefersBillsWhenBalanceWindowMismatched(t *testing.T) {
+	rec := New(filepath.Join(t.TempDir(), "usage.json"))
+	n := time.Now()
+	now := time.Date(n.Year(), n.Month(), n.Day(), 10, 0, 0, 0, n.Location())
+	// 开盘 18087 → 之后到账 300 → 18347：余额差是「涨 260」，钳零后消耗为 0
+	rec.NoteBalance("u1", "号一", 18087, now)
+	rec.NoteBalance("u1", "号一", 18347, now.Add(time.Minute))
+	rec.NoteBillsSpent("u1", "号一", 40, time.Now())
+
+	d := rec.TodayByUID()["u1"]
+	if spend, real := d.SpendReal(); !real || spend != 40 {
+		t.Fatalf("SpendReal = %v/%v, want 40/true（余额差低估时必须用流水兜底）", spend, real)
+	}
+	if want := Round2(d.Income - 40); d.NetChange() != want {
+		t.Fatalf("NetChange = %v, want %v", d.NetChange(), want)
+	}
+}
+
+// 流水缓存过期（超过 6 小时没刷新）就回退到余额差。
+func TestSpendRealIgnoresStaleBills(t *testing.T) {
+	rec := New(filepath.Join(t.TempDir(), "usage.json"))
+	n := time.Now()
+	now := time.Date(n.Year(), n.Month(), n.Day(), 8, 0, 0, 0, n.Location())
+	rec.NoteBalance("u1", "号一", 1000, now)
+	rec.NoteBalance("u1", "号一", 900, now.Add(time.Minute))
+	rec.NoteBillsSpent("u1", "号一", 500, time.Now().Add(-billsFreshWindow-time.Minute))
+
+	if spend, _ := rec.TodayByUID()["u1"].SpendReal(); spend != 100 {
+		t.Fatalf("SpendReal = %v, want 100（过期的流水缓存必须被忽略）", spend)
+	}
+}

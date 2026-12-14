@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net/http"
 	"strings"
 	"time"
@@ -197,9 +198,9 @@ const captchaCloseJS = `(() => {
 // dismissCaptcha 关掉验证码弹窗。
 //
 // 关掉是必须的：弹窗挂着时客户端会一直停在「领取中」，用户下次打开客户端
-// 点什么都领不了。滑块本身用 CDP 合成事件拖不动（实测 pointer/mouse 两种
-// 事件都拿不到，阿里云只接受真实输入），所以这里只负责把弹窗收掉、让状态
-// 回到「重新领取」，把剩下的一步留给人在客户端点。
+// 点什么都领不了。注意这里只负责「收尾」——先由 solveCaptchaSlider 尝试自动
+// 拖动（Input 域的真实鼠标序列能触发阿里云 SDK，2026-12-14 实测可通过），
+// 只有拖不过时才关窗丢掉这次领取、回「重新领取」交给下一轮。
 func (c *cdpConn) dismissCaptcha() error {
 	s, err := c.evalString(captchaCloseJS)
 	if err != nil {
@@ -218,13 +219,19 @@ func (c *cdpConn) dismissCaptcha() error {
 	return c.clickPoint(pt.X, pt.Y)
 }
 
-// popupCloseJS 找「点掉就能让页面回到常态」的模态框入口。
+// popupCloseJS 找「点掉就能让页面回到常态」的模态框入口，并**直接对元素派发 click**。
 //
-// 专门用于启动时那一类提示（更新说明、公告、引导），它们会盖在领取按钮上；
-// 只认明确的关闭类文案，避免误点「立即更新」「前往设置」这种会改变客户端状态的按钮。
+// 专门用于启动提示（更新说明、公告、引导）与「积分已到账」这类弹窗，它们会盖在
+// 领取按钮和活动卡片上。只认明确的关闭类文案，避免误点「立即更新」「前往设置」
+// 这种会改变客户端状态的按钮。
+//
+// 为什么不再按坐标点：关闭类按钮常常压在活动卡片上方，弹窗一收（或正在收）时
+// 同一个坐标就落到卡片上，活动页被打开——2026-12-14 用户反馈的「经常点到下面
+// 那个活动去」就是这么发生的。元素 click 只作用于这个元素本身，与布局无关。
+// `<a>` 除外：它的 click 会导航，交回 Go 侧走坐标/ESC，不在这里盲点。
 const popupCloseJS = `(() => {
   const texts = ['我知道了','知道了','稍后再说','稍后','跳过','关闭','确定','不再提示','以后再说'];
-  const els = [...document.querySelectorAll('button,a,[role="button"]')].filter(el => {
+  const els = [...document.querySelectorAll('button,[role="button"],a')].filter(el => {
     const t = (el.innerText || el.getAttribute('aria-label') || '').trim();
     if (!t) return false;
     if (!texts.some(x => t === x || (t.length <= 8 && t.includes(x)))) return false;
@@ -233,25 +240,28 @@ const popupCloseJS = `(() => {
   });
   if (!els.length) return '';
   const el = els[0];
-  const r = el.getBoundingClientRect();
-  return JSON.stringify({x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), text: (el.innerText || el.getAttribute('aria-label') || '').trim()});
+  const text = (el.innerText || el.getAttribute('aria-label') || '').trim();
+  if (el.tagName.toLowerCase() === 'a') return JSON.stringify({text: text, via: 'link'});
+  el.click();
+  return JSON.stringify({text: text, via: 'element'});
 })()`
 
 // dismissPopup 关掉盖住页面的提示弹窗，返回关掉的那个按钮文案（没关成返回空串）。
 //
 // 顺序是「先找关闭按钮，再按 ESC」：只有 ESC 时某些框架的弹窗不会自己收，
 // 而 ESC 也不会误触弹窗里的业务按钮，所以放在第二步做兜底。
+// 关闭类按钮一律走元素 click（见 popupCloseJS 的注释），只有 `<a>` 才退回坐标。
 func (c *cdpConn) dismissPopup() string {
 	if s, err := c.evalString(popupCloseJS); err == nil && strings.TrimSpace(s) != "" {
 		var hit struct {
-			X    int    `json:"x"`
-			Y    int    `json:"y"`
 			Text string `json:"text"`
+			Via  string `json:"via"`
 		}
 		if json.Unmarshal([]byte(s), &hit) == nil {
-			if c.clickPoint(hit.X, hit.Y) == nil {
+			if hit.Via == "element" {
 				return hit.Text
 			}
+			// 链接类不盲点：坐标点击会连带把下面的活动卡片一起点掉，改走 ESC。
 		}
 	}
 	if err := c.pressEscape(); err == nil {
@@ -287,6 +297,20 @@ const claimAfterClickJS = `(() => {
   return 'gone';
 })()`
 
+// currentURL 读页面地址。用来区分「按钮消失=进入领取中」与「页面被导航走=点错了」。
+func (c *cdpConn) currentURL() string {
+	s, err := c.evalString(`String(location.href || '')`)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+// goBack 退回上一页，撤销误点活动卡片造成的导航。
+func (c *cdpConn) goBack() {
+	_, _ = c.evalString(`(() => { history.back(); return 'ok'; })()`)
+}
+
 // claimByElementJS 直接对按钮派发 click，作为坐标点空时的兜底。
 //
 // 坐标点击失效的场景（按钮被挤走、被弹窗盖住）里，这一条仍可能打中按钮本身；
@@ -306,6 +330,142 @@ func (c *cdpConn) clickByElement() (bool, error) {
 		return false, err
 	}
 	return strings.TrimSpace(s) == "ok", nil
+}
+
+// dragRect 是 viewport 里的一个矩形（CSS px，与 CDP Input 域坐标同单位）。
+type dragRect struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+	W float64 `json:"w"`
+	H float64 `json:"h"`
+}
+
+// captchaSliderState 是滑块弹窗的当前状态。
+//
+// Shown 只有在弹窗真的可见（display 不是 none、矩形有面积）时才为 true：
+// 客户端把弹窗挂在 DOM 里常驻，只是 display:none，拿「元素存在」当判据会一直误判。
+type captchaSliderState struct {
+	Shown  bool      `json:"shown"`
+	Slider *dragRect `json:"slider"`
+	Track  *dragRect `json:"track"`
+	Err    string    `json:"err"`
+	Tip    string    `json:"tip"`
+}
+
+// captchaSliderJS 读滑块弹窗的可见性与滑块/轨道坐标。
+//
+// 元素 id 来自客户端里的阿里云 SDK 1.3.0 真实 DOM（2026-12-14 实测抓取）：
+// 手柄 #aliyunCaptcha-sliding-slider，轨道 #aliyunCaptcha-sliding-body，
+// 失败提示 #aliyunCaptcha-sliding-errorCode / #aliyunCaptcha-sliding-failTip。
+const captchaSliderJS = `(() => {
+  const p = document.getElementById('aliyunCaptcha-window-popup');
+  if (!p) return JSON.stringify({shown: false});
+  const cs = getComputedStyle(p);
+  const pr = p.getBoundingClientRect();
+  if (cs.display === 'none' || cs.visibility === 'hidden' || pr.width <= 0) return JSON.stringify({shown: false});
+  const s = document.getElementById('aliyunCaptcha-sliding-slider');
+  const t = document.getElementById('aliyunCaptcha-sliding-body');
+  const e = document.getElementById('aliyunCaptcha-sliding-errorCode');
+  const f = document.getElementById('aliyunCaptcha-sliding-failTip');
+  if (!s || !t) return JSON.stringify({shown: true});
+  const r = el => { const q = el.getBoundingClientRect(); return {x: q.x, y: q.y, w: q.width, h: q.height}; };
+  return JSON.stringify({shown: true, slider: r(s), track: r(t), err: ((e && e.innerText) || '').trim(), tip: ((f && f.innerText) || '').trim()});
+})()`
+
+// readCaptchaSlider 读一次滑块状态。
+func (c *cdpConn) readCaptchaSlider() (captchaSliderState, error) {
+	var st captchaSliderState
+	s, err := c.evalString(captchaSliderJS)
+	if err != nil {
+		return st, err
+	}
+	if strings.TrimSpace(s) == "" {
+		return st, nil
+	}
+	if err := json.Unmarshal([]byte(s), &st); err != nil {
+		return st, fmt.Errorf("解析滑块状态失败: %w (%s)", err, s)
+	}
+	return st, nil
+}
+
+// solveCaptchaSlider 自动把阿里云滑块拖到最右边，返回是否通过。
+//
+// 为什么必须走 Input 域：阿里云 SDK 监听的是 mousedown/mousemove/mouseup 的
+// 真实事件（isTrusted 为真），Runtime 里派发的合成事件它一律不认。CDP 的
+// Input.dispatchMouseEvent 走浏览器输入管线，isTrusted=true，因此能触发它。
+//
+// 2026-12-14 实测：这条轨迹一次通过 —— 弹窗消失、服务端 status=claimed、
+// daily_points 从 1489 涨到 1789。失败时（err/tip 里有「验证失败」）阿里云会
+// 把滑块复位，所以这里再拖一次；两次都不过就交给上层关窗重试。
+func (c *cdpConn) solveCaptchaSlider() (bool, error) {
+	for round := 1; round <= 2; round++ {
+		st, err := c.readCaptchaSlider()
+		if err != nil {
+			return false, err
+		}
+		if !st.Shown {
+			// 弹窗已经没了：要么上一轮已经通过，要么被别处关掉了，都按「无需再拖」处理。
+			return true, nil
+		}
+		if st.Slider == nil || st.Track == nil {
+			return false, nil
+		}
+		if err := c.dragSlider(st.Slider, st.Track); err != nil {
+			return false, err
+		}
+		// 等 SDK 出结果：通过则弹窗关闭，失败则 errorCode 里写字并把滑块复位。
+		for i := 0; i < 8; i++ {
+			time.Sleep(180 * time.Millisecond)
+			next, nerr := c.readCaptchaSlider()
+			if nerr != nil {
+				return false, nerr
+			}
+			if !next.Shown {
+				return true, nil
+			}
+			if next.Err != "" || next.Tip != "" {
+				break
+			}
+		}
+	}
+	return false, nil
+}
+
+// dragSlider 按人类轨迹把滑块从左侧拖到轨道右端。
+func (c *cdpConn) dragSlider(slider, track *dragRect) error {
+	startX := slider.X + slider.W/2
+	startY := slider.Y + slider.H/2
+	// 终点留 2px 余量：手柄中心对到轨道右端再往里收一点，否则会顶到边界被 SDK 当成异常。
+	targetX := track.X + track.W - slider.W/2 - 2
+
+	// 每轮用新的随机源：同一进程里连续拖多个号，轨迹不能完全一样。
+	rnd := rand.New(rand.NewSource(time.Now().UnixNano()))
+	pts := sliderDragPath(startX, startY, targetX, rnd)
+
+	for _, p := range pts {
+		ev := map[string]any{
+			"type": "mouseMoved", "x": p.X, "y": p.Y, "button": "none", "buttons": 0,
+		}
+		switch p.Action {
+		case dragPress:
+			ev["type"] = "mousePressed"
+			ev["button"] = "left"
+			ev["buttons"] = 1
+			ev["clickCount"] = 1
+		case dragRelease:
+			ev["type"] = "mouseReleased"
+			ev["button"] = "left"
+			ev["buttons"] = 0
+			ev["clickCount"] = 1
+		}
+		if _, err := c.call("Input.dispatchMouseEvent", ev); err != nil {
+			return err
+		}
+		if p.DelayMs > 0 {
+			time.Sleep(time.Duration(p.DelayMs) * time.Millisecond)
+		}
+	}
+	return nil
 }
 
 // clickPoint 发一次真实鼠标点击（合成事件不触发阿里云 SDK 的回调，必须走

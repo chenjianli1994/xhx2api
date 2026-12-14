@@ -169,7 +169,8 @@ type Config struct {
 		KeepaliveEnabled      bool  `json:"keepalive_enabled"`
 		BalanceRefreshEnabled bool  `json:"balance_refresh_enabled"`
 		BalanceRefreshMinutes int   `json:"balance_refresh_minutes"`
-		// IncludeDisabledInTasks 让签到/保活/余额对已禁用账号也执行。
+		// IncludeDisabledInTasks 让保活/余额对已禁用账号也执行。
+		// 签到恒执行、不受本开关影响：禁用只表示不参与选号。
 		IncludeDisabledInTasks bool `json:"include_disabled_in_tasks"`
 		// NewAccountGraceDays 新号静默期（天）。
 		NewAccountGraceDays int `json:"new_account_grace_days"`

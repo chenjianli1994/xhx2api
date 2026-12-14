@@ -59,6 +59,9 @@ OpenAI / Anthropic 兼容的多账号 LLM 网关：把上游 `raccoon-*` / `sn-*
 | 空正文 + `finish_reason=length`、思考吃光额度 | `docs/方案/上游契约与实测基线.md` | `internal/server/bodyfix.go` |
 | 流式半截、缺 `finish_reason`、流内错误帧 | `docs/方案/上游契约与实测基线.md` | `internal/server/messages_stream.go` |
 | 签到全 skipped、报「未绑设备」、积分没到账 | `docs/方案/账号与积分签到.md` | `internal/scheduler`、`upstream.BindDevice` |
+| 已禁用账号还要签到吗、签到被跳过 | `docs/方案/账号与积分签到.md` | `scheduler.checkinAll`（不看 `Disabled`）、`schedule.include_disabled_in_tasks`（只管保活/刷余额） |
+| 签到弹阿里云滑块「请按住滑块」、日志「人机验证拦下」 | `docs/方案/账号与积分签到.md` | `internal/clientclaim/cdp.go` 的 `solveCaptchaSlider`/`dragSlider`、`internal/clientclaim/slider_path.go`；弹窗可见性按矩形面积判（DOM 常驻） |
+| 点「领取积分」或关弹窗后客户端跳到活动页（「立即参与」卡片）、本轮没领到 | `docs/方案/账号与积分签到.md` | `internal/clientclaim/claim.go` 的 `clickClaimButton`（点击前重取坐标、`Hit=false` 走元素 click）、`claimReaction`/`goneMeansNavigated`（地址变了就 `goBack`）、`internal/clientclaim/cdp.go` 的 `popupCloseJS`（关闭类按钮直接 `el.click()`） |
 | uid 是 `pu-…`、账号导入成功但请求全 400 | `docs/方案/账号与积分签到.md` | `upstream.ConfirmIAM` |
 | 代理连不通、出口被 403、请求变慢 | `docs/方案/代理与出口风控.md` | `internal/upstream/client.go` 的 `proxyManager` |
 | 生图超时、尺寸被静默压、生图 429 | `docs/方案/生图通道.md` | `internal/server/images_fetch.go` |
@@ -92,9 +95,9 @@ OpenAI / Anthropic 兼容的多账号 LLM 网关：把上游 `raccoon-*` / `sn-*
 | 状态 | 方案 | 设计文档 | 当前结论 / 缺口 |
 | --- | --- | --- | --- |
 | 已落地 | 上游契约与实测基线 | `docs/方案/上游契约与实测基线.md` | 额度改写 / 错误分类 / 流式终态 / 并发闸都有回归测试；**上游 SSE 非增量**（整段生成后一次性推送，`ttfb_ms` 即整段生成时间，吞吐按 `completion/ttfb` 算）；遇到新上游行为先在此登记再改代码 |
-| 部分落地 | 账号与积分签到 | `docs/方案/账号与积分签到.md` | 导入、签到、设备绑定可用；保活「跳过」分清无票（`no_refresh`，需重新登录）与未到窗口；**每日积分要客户端主动领取**（面板「签到」= 先查流水、未领就调客户端领，约 30 秒/号；账号行「登录客户端」推凭证并重启，自动备份、客户端会丢 refresh_token，约 30 天重推；`schedule.checkin_via_client` 让定时签到也走客户端）；点按钮前用 `elementFromPoint` 校验命中，被启动弹窗盖住会先关弹窗再重试，滑块拦下关窗重试 3 次；两号间持锁随机停 20–30 秒；账号列主行显示完整手机号（导入时补资料）+ 第二行备注（未绑设备也在此显示）；扫码登录 `/login/mp` 仍 404 |
+| 部分落地 | 账号与积分签到 | `docs/方案/账号与积分签到.md` | 导入、签到、设备绑定可用；**签到不看禁用**（禁用只挡选号；`include_disabled_in_tasks` 只管保活/刷余额）；保活跳过分清无票（`no_refresh`）与未到窗口；每日积分须客户端主动领取（面板「签到」先查后领，约 30 秒/号；`checkin_via_client` 让定时签到也走客户端），点按钮前 `elementFromPoint` 校验、被弹窗盖住先关窗重试、**阿里云滑块自动拖动**（真鼠标序列 + 34–46 段 ease-out 轨迹，实测拖过去即出票到账），拖不过才关窗重试 3 次；两号间持锁随机停 20–30 秒；账号列主行完整手机号 + 第二行备注；扫码登录 `/login/mp` 仍 404 |
 | 已落地 | 代理与出口风控 | `docs/方案/代理与出口风控.md` | 按账号粘性出口 + 失败回落直连 5 分钟冷却；代理侧容量抖动需等待重测 |
-| 已落地 | 模型与计费 | `docs/方案/模型与计费.md` | 目录 / 别名 / 倍率已实测；**单笔扣分下限 1 分**（2026-12-08 账单 99 条：96×1、2×2、1×8，无 0 分）；**估算≠实扣**：按全量 token 估比余额差高一个数量级（缓存命中不计费），面板「今日积分」= 净增（今日获得 − 今日消耗，消耗由余额差反推、估算标「估」），「今日调用」按 body 指纹折叠重发（列内只显示次数 + 最近调用相对时间）；积分列报「最近一批每日积分到期」（只算会作废的批次、天数向下取整）；`raccoon-chat-ml-5-5` 倍率按 x1 估 |
+| 已落地 | 模型与计费 | `docs/方案/模型与计费.md` | 目录 / 别名 / 倍率已实测；**单笔扣分下限 1 分**（2026-12-08 账单 99 条：96×1、2×2、1×8，无 0 分）；**估算≠实扣**：按全量 token 估比余额差高一个数量级（缓存命中不计费），面板「今日积分」= 净增（今日获得 − 今日消耗，消耗优先取上游今日流水、缺失时用余额差反推），「今日调用」按 body 指纹折叠重发（列内只显示次数 + 最近调用相对时间）；积分列报「最近一批每日积分到期」（只算会作废的批次、天数向下取整）；`raccoon-chat-ml-5-5` 倍率按 x1 估 |
 | 已落地 | 生图通道 | `docs/方案/生图通道.md` | 9 种形态线上通过；生图单账号并发上限 10 未随对话降到 5 复核 |
 | 已落地 | 面板与配置 | `docs/方案/面板与配置.md` | 行签名增量更新 + 双保存语义；配置页按 5 个功能组分块（组头可折叠，折叠不丢提交）；操作列改内联 SVG 图标（移除「余额」「客户端领分」，签到即领分）；签到图标按今日状态着色（已签绿/未签红）；样式验证必须落到计算样式 |
 | 已落地 | 账号权重与顺序 | `docs/方案/账号权重与顺序.md` | 手写权重 ×（1 + 到期积分加成 + 闲置补偿）：最近一批每日积分按 6h/1d/3d/7d 分档 +12/8/5/3（0 可关档），净增倍率已移除；`weighted_random` 与 `smooth_weighted` 共用同一 `weightOf`；装配期归一修掉 `least_in_flight`/`weighted` 长期失效；显示顺序只排副本不改调度 |
