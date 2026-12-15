@@ -634,7 +634,7 @@ table.grid tbody tr:last-child td { border-bottom: 0; }
 }
 
 /* 账号行的积分进度条：一眼看出「这个号还剩多少」，比纯数字快。 */
-.cred-cell { min-width: 96px; }
+.cred-cell { min-width: 110px; }
 .cred-cell .n { font-variant-numeric: tabular-nums; font-weight: 550; }
 .cred-cell .of { color: var(--ink-3); font-weight: 400; font-size: 11px; }
 .cred-cell .bar {
@@ -653,6 +653,39 @@ table.grid tbody tr:last-child td { border-bottom: 0; }
 }
 .cred-cell .bar > i.warn { background: var(--warn); }
 .cred-cell .bar > i.bad { background: var(--bad); }
+
+/* Token 有效期：进度条以 30 天为满格基准；选择器必须带 .exp-cell 祖先，
+   否则裸 .bar 会同时命中上面的积分条。 */
+.exp-cell { min-width: 104px; }
+.exp-cell .bar {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--line);
+  margin-top: 4px;
+  overflow: hidden;
+}
+.exp-cell .bar > i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--ok);
+  transition: width .3s ease;
+}
+.exp-cell .bar > i.warn { background: var(--warn); }
+.exp-cell .bar > i.bad { background: var(--bad); }
+
+/* 速率与有效期两列把状态直接挂在数字 span 上，而 .warn/.bad 在别处都是限定形式
+   （.tag.warn / .pill.warn …），所以这里要一组账号表内的裸类规则。 */
+#accounts-table .ok { color: var(--ok); }
+#accounts-table .warn { color: var(--warn); }
+#accounts-table .bad { color: var(--bad); }
+
+/* 参与调度列：只放一个开关，居中且不随内容撑开列宽。 */
+.sched-cell { width: 1%; white-space: nowrap; text-align: center; }
+
+/* 账号表表头保留原始大小写：其他表用大写很好看，但这一列叫「速率(tok/s)」，
+   大写会渲染成「速率(TOK/S)」，和面板里其它地方的速率单位写法不一致。 */
+#accounts-table thead th { text-transform: none; }
 
 .dot {
   display: inline-block;
@@ -813,7 +846,7 @@ table.grid tbody tr:last-child td { border-bottom: 0; }
   color: var(--ink-2);
 }
 .logbox .lt { color: var(--ink-3); margin-right: 8px; }
-.switch {
+.log-switch {
   font-size: 12px;
   color: var(--ink-2);
   display: inline-flex;
@@ -1268,9 +1301,10 @@ input::placeholder, textarea::placeholder { color: var(--ink-3); }
   .acc-cards table.grid td::before {
     content: attr(data-label);
     flex: none;
-    width: 62px;
+    width: 86px;
     font-size: 11px;
     color: var(--ink-3);
+    white-space: normal;
   }
   /* 账号名整行显示，不要「账号」标签 */
   .acc-cards table.grid td.who { display: block; padding-bottom: 6px; }
@@ -1278,8 +1312,19 @@ input::placeholder, textarea::placeholder { color: var(--ink-3); }
   .acc-cards table.grid td.acts { padding-top: 8px; }
   .acc-cards table.grid td.acts::before { display: none; }
   .acc-cards .rowacts { flex-wrap: wrap; }
-  .acc-cards .cred-cell { min-width: 0; }
-  .acc-cards .cred-cell .bar { max-width: 180px; }
+  /* 积分余额列在卡片里是「数字 / 进度条 / 今日 ±N / 到期批次」四块，flex 行排会把
+     后两块挤到同一行并顶出 320px 的卡片边界（2026-12-14 320px 截图复验）。这一列
+     干脆退出 flex：label 与四块内容都按块级堆叠，天然各占一行。
+     注意必须带 `table.grid td` 前缀：`.acc-cards table.grid td{display:flex}` 的特异性
+     高于 `.acc-cards .cred-cell`，只写后者会被它压住（第一次改就栽在这里）。 */
+  .acc-cards table.grid td.cred-cell { display: block; }
+  .acc-cards table.grid td.cred-cell::before { display: block; margin-bottom: 2px; }
+  .acc-cards .cred-cell .bar { max-width: none; }
+  /* 卡片化后 td 是 flex 容器：有效期列要让进度条单独占一行、副行可截断，
+     否则 86px label 挤走的宽度会让 3px 进度条宽度算成 0。 */
+  .acc-cards .exp-cell { min-width: 0; flex-wrap: wrap; }
+  .acc-cards .exp-cell .bar { flex: 1 1 100%; max-width: none; margin-top: 6px; }
+  .acc-cards .exp-cell .uid { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
   .model-grid { grid-template-columns: 1fr; padding: 10px 11px 6px; }
   .kv-grid { grid-template-columns: 1fr; padding: 4px 12px 12px; }

@@ -19,6 +19,50 @@ func newTestPool(t *testing.T, uids ...string) *Pool {
 	return p
 }
 
+func TestListCarriesRefreshedAtAndSessionCapped(t *testing.T) {
+	const refreshedAt = "2026-12-14T15:30:00Z"
+	a := &auth.Auth{Data: auth.Data{
+		UID: "a", Nickname: "a", AccessToken: "tok",
+		RefreshedAt: refreshedAt, SessionCapped: true,
+	}}
+	p := New(Config{StateFile: t.TempDir() + "/state.json"})
+	p.SyncToDir([]*auth.Auth{a})
+
+	entries := p.List()
+	if len(entries) != 1 {
+		t.Fatalf("List 返回 %d 条，期望 1", len(entries))
+	}
+	snap := a.Snapshot()
+	if entries[0].RefreshedAt != snap.RefreshedAt || entries[0].RefreshedAt != refreshedAt {
+		t.Fatalf("RefreshedAt = %q, 期望 %q", entries[0].RefreshedAt, refreshedAt)
+	}
+	if entries[0].SessionCapped != snap.SessionCapped || !entries[0].SessionCapped {
+		t.Fatalf("SessionCapped = %v, 期望 true", entries[0].SessionCapped)
+	}
+}
+
+func TestListDefaultsForLegacyAuth(t *testing.T) {
+	const expiresAt = int64(1900000000123)
+	a := &auth.Auth{Data: auth.Data{
+		UID: "legacy", Nickname: "legacy", AccessToken: "tok",
+		RefreshToken: "refresh", ExpiresAt: expiresAt,
+	}}
+	p := New(Config{StateFile: t.TempDir() + "/state.json"})
+	p.SyncToDir([]*auth.Auth{a})
+
+	entries := p.List()
+	if len(entries) != 1 {
+		t.Fatalf("List 返回 %d 条，期望 1", len(entries))
+	}
+	entry := entries[0]
+	if entry.RefreshedAt != "" || entry.SessionCapped {
+		t.Fatalf("旧式 auth 的新字段应为空/false: %+v", entry)
+	}
+	if entry.ExpiresAt != expiresAt || !entry.HasRefresh {
+		t.Fatalf("旧字段不应受影响: ExpiresAt=%d HasRefresh=%v", entry.ExpiresAt, entry.HasRefresh)
+	}
+}
+
 func TestPickRoundRobin(t *testing.T) {
 	p := newTestPool(t, "a", "b", "c")
 	seen := map[string]int{}

@@ -973,6 +973,10 @@ func (c *Client) refresh(ctx context.Context, a *auth.Auth) (bool, error) {
 		return false, err
 	}
 	a.SetTokens(token, refresh, exp)
+	// 续期成功的时刻无条件记录（exp==0 的未知票也算一次成功续期）；
+	// 并发续期只由发起者记时：跟随者分支与会话到顶分支都不写，避免跟随者
+	// 把自己等待结束的时刻覆盖成别人的续期时刻。
+	a.SetRefreshedAt(time.Now())
 	applyRefreshedUID(a, uid)
 	// 落盘失败不算续期失败：新票已在内存里，当前进程可用；但下一次重启就会掉线，
 	// 所以错误要如实返回给调用方记日志（由 handler/调度器打 WARN）。

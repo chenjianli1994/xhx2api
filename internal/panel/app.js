@@ -364,12 +364,18 @@
 
   function accountState(a) {
     const now = Date.now() / 1000;
-    if (a.disabled) return { text: "已禁用", cls: "bad" };
-    if (a.paused) return { text: "已暂停", cls: "warn" };
-    if (a.breaker_until > now) return { text: "熔断中", cls: "bad", tip: a.cooldown_note };
-    if (a.cooldown_until > now) return { text: "冷却 · " + coolKind(a.cooldown_kind), cls: "warn", tip: a.cooldown_note };
-    if (a.in_flight > 0) return { text: "使用中", cls: "blue" };
-    return { text: "空闲", cls: "ok" };
+    // 「在途 / 成功率 / 平均延迟」三列已从表里删掉，信息不能跟着丢：
+    // 统一拼进状态标签的 tip，四个分支都带，鼠标停在状态上就能看到。
+    const tip = (a.cooldown_note ? a.cooldown_note + " · " : "")
+      + "在途 " + (a.in_flight || 0)
+      + " · 成功率 " + (a.total ? Math.round(((a.success || 0) / a.total) * 100) + "%" : "-")
+      + " · 平均延迟 " + fmtDur(a.avg_latency_ms);
+    if (a.disabled) return { text: "已禁用", cls: "bad", tip };
+    if (a.paused) return { text: "已暂停", cls: "warn", tip };
+    if (a.breaker_until > now) return { text: "熔断中", cls: "bad", tip };
+    if (a.cooldown_until > now) return { text: "冷却 · " + coolKind(a.cooldown_kind), cls: "warn", tip };
+    if (a.in_flight > 0) return { text: "使用中", cls: "blue", tip };
+    return { text: "空闲", cls: "ok", tip };
   }
 
   function coolKind(kind) {
@@ -503,17 +509,6 @@
     return (v > 0 ? "+" : "-") + fmtInt(Math.abs(v));
   }
 
-  // 消耗的纯文本形态（带「估」标记），给副行用：主行只放净增，避免一格里堆三个数字。
-  // 消耗恒为非负：后端已经把「开盘后收入 - 余额净变化」钳到 0，出现负值只可能是
-  // 旧数据，按 0 显示，免得像以前那样把「净涨」写成「耗 +2,300」。
-  function spentText(a) {
-    const real = a.today_spent_real === true;
-    const v = real ? (a.today_spent || 0) : (a.today_credits || 0);
-    const txt = fmtInt(Math.max(0, v));
-    if (!real) return `${txt}<span class="unit">估</span>`;
-    return txt;
-  }
-
   function todayCreditTip(a) {
     const real = a.today_spent_real === true;
     const spent = real ? (a.today_spent || 0) : (a.today_credits || 0);
@@ -589,8 +584,11 @@
       a.phone || "",
       // 备注改了要立刻重绘；到期额度与时刻是余额刷新才变的观察值。
       a.note || "", a.credit_expire || 0, a.credit_expire_points || 0,
-      // 有效期按天进签名：分钟级不起作用，但跨天时「剩 3 天」必须自己变。
-      Math.floor((a.expires_at || 0) / 86400000),
+      // 速率与有效期：新列的可见内容。旧实现按「天」进签名
+      // （Math.floor(expires_at / 86400000)），现在文案细到 0.1 天、还多了进度条与
+      // 续期副行，统一交给 expirySig 一个口径，两套粒度并存会让同一次变化触发两次判定。
+      a.speed_samples || 0, fmtSpeed(a).text, expirySig(a),
+      a.refreshed_at || "", a.session_capped ? 1 : 0, a.session_dead ? 1 : 0,
       // 排序模式也在签名里：自定义顺序下每行多两个 ↑↓ 按钮，
       // 不进签名就会「切了自定义顺序，按钮不出现」。
       state.accView.sort === "custom" ? 1 : 0,
@@ -602,19 +600,118 @@
   // 而裸 token / 客户端目录导入的号只有一个月的票，到期当天直接开始 401。
   const pad2 = (n) => (n < 10 ? "0" + n : "" + n);
 
-  function fmtExpiry(ms) {
-    if (!ms) {
-      return { text: "未知", cls: "muted", tip: "凭证里没有 expires_at（裸 token / 客户端目录导入常见）；到期前重新登录或导入一次即可" };
-    }
+  // 上游正常续期周期实测 30 天。进度条拿它当满格基准：用一个「理想满值」而不是
+  // 池内最大值，条才代表「这一张票还剩多少寿命」，而不是「跟别的号比谁更长」。
+  const EXPIRY_FULL_DAYS = 30;
+
+  // 绝对时刻统一成「YYYY-MM-DD HH:mm」：tip 里的时刻要能直接对上游账单和
+  // 客户端日志，相对时间（还剩 1.2 天）只放正文。
+  function fmtStamp(ms) {
+    if (!(ms > 0)) return "未记录";
     const d = new Date(ms);
-    const date = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-    // 按「还剩几天」定色调：过期当天就该看见红，剩 3 天内黄。
-    // 用 Math.ceil 而不是 round：还剩 20 小时显示「1 天」比显示「0 天」更贴近直觉。
-    const days = Math.ceil((ms - Date.now()) / 86400000);
-    const tip = `到期 ${date} ${pad2(d.getHours())}:${pad2(d.getMinutes())}（还剩 ${days} 天）`;
-    if (days <= 0) return { text: `${date} 已过期`, cls: "bad", tip: "access_token 已过期：上游会直接拒绝，重新登录或导入一次恢复" };
-    if (days <= 3) return { text: `${date} · ${days}天`, cls: "warn", tip };
-    return { text: `${date} · ${days}天`, cls: "", tip };
+    if (Number.isNaN(d.getTime())) return "未记录";
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} `
+      + `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+
+  // 续期副行：有值就走 data-ago 让 1 秒 tick 自己走秒；解析失败（老数据写了非
+  // RFC3339 的字符串）退化成纯文本时刻，不能显示成「未记录」——那等于把
+  // 「续期过但格式不认识」谎报成「从没续期」。
+  function refreshSubHtml(a) {
+    const raw = a.refreshed_at || "";
+    if (!raw) return "未记录续期";
+    const ms = Date.parse(raw);
+    if (!(ms > 0)) return `最后续期 ${esc(raw)}`;
+    const ts = Math.floor(ms / 1000);
+    return `最后续期 <span data-ago="${ts}">${fmtAgo(ts)}</span>`;
+  }
+
+  // fmtExpiry 收账号对象（旧签名收毫秒：只能出文案，出不了进度条与续期副行）。
+  // 四种形态各自的含义：
+  //   capped = refresh_token 还在、但会话已被上游判到顶，换不出新票（「残票」）
+  //   未知   = 凭证里压根没有 expires_at（裸 token / 客户端目录导入）
+  //   已过期 = 上游会直接 401，必须重新登录
+  //   正常   = 剩余天数 + 进度条
+  function fmtExpiry(a) {
+    a = a || {};
+    const capped = !!a.session_capped;
+    const expMs = Number(a.expires_at) || 0;
+    const expAbs = fmtStamp(expMs);
+    // 解析失败时与 refreshSubHtml 的副行口径一致：显示原文，不能把「续期过但格式
+    // 不认识」谎报成「未记录」。
+    const refMs = a.refreshed_at ? Date.parse(a.refreshed_at) : 0;
+    const refAbs = a.refreshed_at ? (refMs > 0 ? fmtStamp(refMs) : a.refreshed_at) : "未记录";
+    const cappedNote = "残票：refresh_token 还在，但会话已被上游判到顶，不会再签出新票，只能重新登录";
+    if (capped) {
+      return {
+        text: "会话到顶（残票）", cls: "bad", pct: 0, capped: true,
+        tip: `到期 ${expAbs} · 最后续期 ${refAbs} · ${cappedNote}`,
+        subHtml: refreshSubHtml(a),
+      };
+    }
+    if (!(expMs > 0)) {
+      return {
+        text: "未知", cls: "muted", pct: 0, capped,
+        tip: `凭证里没有 expires_at（裸 token / 客户端目录导入常见）：到期前重新登录或导入一次即可 · 最后续期 ${refAbs}`,
+        subHtml: refreshSubHtml(a),
+      };
+    }
+    const remain = expMs - Date.now();
+    if (remain <= 0) {
+      return {
+        text: "已过期", cls: "bad", pct: 0, capped,
+        tip: `access_token 已于 ${expAbs} 过期：上游会直接拒绝，重新登录或导入一次恢复 · 最后续期 ${refAbs}`,
+        subHtml: refreshSubHtml(a),
+      };
+    }
+    const days = remain / 86400000;
+    const pct = Math.max(0, Math.min(100, (days / EXPIRY_FULL_DAYS) * 100));
+    // 颜色档按 Math.ceil(days)：还剩 20 小时算「1 天内」转黄，与正文「1.0 天」自洽。
+    const cls = Math.ceil(days) <= 3 ? "warn" : "";
+    return {
+      text: days.toFixed(1) + " 天", cls, pct, capped,
+      tip: `到期 ${expAbs}（还剩 ${days.toFixed(1)} 天）· 最后续期 ${refAbs}`,
+      subHtml: refreshSubHtml(a),
+    };
+  }
+
+  // 速率：最近几次流式对话的 completion ÷ 上游生成耗时（TTFB），后端取中位数。
+  // 样本不足 3 个一律不出数：单次调用受提示词长度和模型影响极大，一个样本
+  // 足够把人误导成「这个号突然变快了」。非流式与生图没有可比的分母，不入样。
+  function fmtSpeed(a) {
+    const samples = a.speed_samples || 0;
+    const rate = a.speed_tok_per_sec || 0;
+    const tip = `最近 ${samples} 次流式对话的 completion÷上游生成耗时（取中位数）；非流式与生图调用不参与统计`
+      + "。本网关上游是非增量 SSE，单次请求的首字节时间本来就是整段生成时间，所以这个数值就是真实生成速率";
+    if (samples < 3 || rate <= 0) return { text: "—", cls: "muted", samples, tip };
+    // 阈值按本网关自己的实测分布定：上游非增量 SSE，2026-12-14 连发 7 个流式样本
+    // 落在 4.7–29.6 tok/s、中位数 10。参考项目那套 120/60 是给真增量模型（≈300 tok/s）
+    // 定的，直接搬过来这一列会永远是红的。
+    const cls = rate >= 25 ? "" : rate >= 10 ? "warn" : "bad";
+    return { text: rate.toFixed(1) + " tok/s", cls, samples, tip };
+  }
+
+  // 调度开关单独成一列：它表达的是「这个号长期参不参与选号」，在操作列里和一群
+  // 一次性动作（签到/测连通/移除）混排时几乎看不出当前是开是关；开关把手的位置
+  // 本身就在表达状态。关掉只影响选号，账号与凭证都保留。
+  function renderSchedCell(a) {
+    const schedOn = !a.disabled;
+    return `<td class="sched-cell" data-label="参与调度">`
+      + `<button class="switch${schedOn ? " on" : ""}" data-act="toggle-sched" data-uid="${esc(a.uid)}" `
+      + `role="switch" aria-checked="${schedOn}" title="${schedOn
+        ? "调度开启中（点一下关掉：账号保留，不再参与选号）"
+        : "调度已关闭（点一下恢复参与选号）"}">`
+      + `<i></i></button></td>`;
+  }
+
+  // 进 accRowSig 的「有效期指纹」。text 里是 1 位小数的剩余天数，约 2.4 小时才变
+  // 一次，因此只有跨过那个点才重绘一行——比按天进签名细，又不会每轮都重建整表。
+  // 但颜色档 cls 由 Math.ceil(days) <= 3 决定：从 3.05 天走到 2.99 天时 text 仍是
+  // 「3.0 天」、floor(pct) 与 refreshed_at 也不变，cls 若不进签名，黄/默认色最长会
+  // 滞后约 2.4 小时才重绘，所以 cls 必须参与签名。
+  function expirySig(a) {
+    const ex = fmtExpiry(a);
+    return ex.text + "|" + ex.cls + "|" + Math.floor(ex.pct) + "|" + (a.session_capped ? 1 : 0) + "|" + (a.refreshed_at || "");
   }
 
   // 操作列图标：内联 SVG（lucide 风格，15px、currentColor、描边 1.8）。
@@ -642,13 +739,7 @@
   function accRowHtml(a, maxCred) {
     const now = Date.now() / 1000;
     const st = accountState(a);
-    const total = a.total || 0;
-    const rate = total ? ((a.success / total) * 100).toFixed(0) + "%" : "-";
     const signed = a.checked_in === todayStr();
-    // 未绑提示统一收在账号列（见 devTag），签到列回到纯签到语义：
-    // 未绑号若今天恰好签过（历史数据、或绑定后又解绑），签到列会显示「已签」，
-    // 未绑这件事就整行都看不出来了——这才是要修的地方。
-    const checkin = signed ? `<span class="tag ok">已签</span>` : `<span class="tag">未签</span>`;
     // 账号列的未绑提示：放在第一列是因为它决定「这个号有没有资格拿每日积分」，
     // 比签到状态更该被先看到；用标签而不是纯文字，扫视时不会漏掉。
     const devTag = a.device_bound === "unbound"
@@ -660,13 +751,8 @@
     const pct = Math.min(100, Math.round(((a.credits || 0) / maxCred) * 100));
     const pctCls = pct < 15 ? "bad" : pct < 40 ? "warn" : "";
     const actions = [];
-    // 调度开关做成图标开关（role=switch）：参考项目就是这个形态。
-    // 文字按钮「禁用/启用」两个状态各占一格，扫视时几乎看不出当前到底是开还是关；
-    // 开关的把手位置本身就在表达状态。关掉只影响选号，账号与凭证都保留。
-    const schedOn = !a.disabled;
-    actions.push(`<button class="switch${schedOn ? " on" : ""}" data-act="toggle-sched" data-uid="${esc(a.uid)}" ` +
-      `role="switch" aria-checked="${schedOn}" title="${schedOn ? "调度开启中（点一下关掉：账号保留，不再参与选号）" : "调度已关闭（点一下恢复参与选号）"}">` +
-      `<i></i></button>`);
+    // 调度开关已移交第二列「参与调度」（renderSchedCell）：那是它的语义位置，
+    // 操作列只留一次性动作，一排图标里混一个常驻开关看不出当前状态。
     const checkinTip = signed ? "今日已签到" : "签到：先查今天领没领，没领就调官方客户端自动领取（会重启客户端）";
     actions.push(iconBtn("checkin", a.uid, "checkin", checkinTip, "", signed ? "ok" : "bad"));
     // 备注：改一次就写进账号文件（换机器打开面板也还在），显示在账号列第二行。
@@ -711,41 +797,46 @@
     // 主行放手机号：昵称撞名时它是唯一能一眼分清是谁的信息；没有手机号才退昵称。
     // 第二行小字放备注（没设备注就退 uid），所以 uid 不再单独占一行。
     const nowSec = Math.floor(Date.now() / 1000);
-    const credTitle = `剩余 ${fmtNum(a.credits)}（池内最高 ${fmtNum(maxCred)}）` +
+    // 积分条只表达「池内占比」，绝对量（剩余多少、池内最高多少）与到期批次一起
+    // 挂在条的 tip 上：格子里已经要放余额、今日净增、到期批次三行，再塞数字会糊掉。
+    const barTip = `剩余 ${fmtNum(a.credits)}（池内最高 ${fmtNum(maxCred)}，占比 ${pct}%）` +
       (a.credit_expire > nowSec
         ? `；${fmtNum(a.credit_expire_points)} 分 ${fmtDue(a.credit_expire - nowSec)}到期`
         : "");
+    const sp = fmtSpeed(a);
+    const ex = fmtExpiry(a);
+    // 「今日 +N/-N」紧跟在余额下面：余额是存量、净增是流量，只看余额看不出今天
+    // 是在涨还是在掉；0 也照显，否则会被读成「今天没数据」。
+    const net = Math.round(a.today_net || 0);
+    const netCls = net > 0 ? "ok" : net < 0 ? "bad" : "";
     return `<tr data-uid="${esc(a.uid)}">
       <td class="who" data-label="账号">
         <div class="acct-name" title="${esc(a.note ? a.nickname || a.uid : "")}">${esc(a.phone || a.nickname || a.uid)}</div>
         <div class="uid">${devTag}${esc(a.note || a.uid)}${a.has_refresh ? "" : " · 无续期令牌"}</div>
       </td>
-      <td class="cred-cell" data-label="积分" title="${esc(credTitle)}">
-        <div class="n">${fmtNum(a.credits)}</div>
-        <div class="bar"><i class="${pctCls}" style="width:${pct}%"></i></div>
-        ${creditExpireLine(a)}
-      </td>
-      <td data-label="签到">${checkin}</td>
+      ${renderSchedCell(a)}
       <td data-label="状态" title="${esc(st.tip || "")}"><span class="tag ${st.cls}">${esc(st.text)}</span>
         ${a.cooldown_note && (a.cooldown_until > now) ? `<div class="uid">${esc(a.cooldown_note)}</div>` : ""}
         ${a.last_error && !(a.cooldown_until > now) ? `<div class="uid" title="${esc(a.last_error)}">${esc(a.last_error.slice(0, 40))}</div>` : ""}
       </td>
-      <td class="num" data-label="在途">${a.in_flight || 0}</td>
-      <td class="num" data-label="今日调用" title="${esc(todayCallTip(a))}">${fmtNum(callCount(a))}
+      <td class="num" data-label="权重">${weightCell}</td>
+      <td class="num" data-label="速率" title="${esc(sp.tip)}"><span class="${sp.cls}">${esc(sp.text)}</span></td>
+      <td class="cred-cell" data-label="积分余额" title="${esc(todayCreditTip(a))}">
+        <div class="n">${fmtNum(a.credits)}</div>
+        <div class="bar" title="${esc(barTip)}"><i class="${pctCls}" style="width:${pct}%"></i></div>
+        <div class="uid"><span class="${netCls}">今日 ${fmtNet(a)}</span></div>
+        ${creditExpireLine(a)}
+      </td>
+      <td class="num" data-label="本日调用" title="${esc(todayCallTip(a))}">${fmtNum(callCount(a))}
         <div class="uid muted" title="${a.today_last_at ? "" : "时间戳从本次升级起记录，历史调用没有这一项"}">${a.today_last_at
           ? `最近 <span data-ago="${a.today_last_at}">${fmtAgo(a.today_last_at)}</span>`
           : "最近 —"}</div>
       </td>
-      <td class="num" data-label="今日积分" title="${esc(todayCreditTip(a))}">
-        <span class="${a.today_net < 0 ? "bad" : a.today_net > 0 ? "ok" : ""}">${fmtNet(a)}</span>
-        <div class="uid muted">获 ${fmtInt(a.today_income || 0)} · 耗 ${spentText(a)}${a.today_spent_from && a.today_spent_from !== "00:00" ? `<span class="unit">自${a.today_spent_from}</span>` : ""}</div>
+      <td class="num exp-cell" data-label="Token 有效期" title="${esc(ex.tip)}">
+        <span class="${ex.cls}">${esc(ex.text)}</span>
+        ${ex.pct > 0 ? `<div class="bar"><i class="${ex.cls}" style="width:${ex.pct}%"></i></div>` : ""}
+        <div class="uid">${ex.subHtml}</div>
       </td>
-      <td class="num" data-label="权重">${weightCell}</td>
-      ${(() => { const ex = fmtExpiry(a.expires_at || 0);
-        return `<td class="num" data-label="有效期" title="${esc(ex.tip)}"><span class="${ex.cls}">${esc(ex.text)}</span></td>`;
-      })()}
-      <td class="num" data-label="成功率">${rate}</td>
-      <td class="num" data-label="延迟">${fmtDur(a.avg_latency_ms)}</td>
       <td class="acts" data-label="操作"><div class="rowacts">${actions.join("")}</div></td>
     </tr>`;
   }
@@ -843,7 +934,7 @@
 
     if (!list.length) {
       accRows.clear();
-      tbody.innerHTML = `<tr><td colspan="12"><div class="empty">
+      tbody.innerHTML = `<tr><td colspan="9"><div class="empty">
         <div class="big">账号池是空的</div>
         点右上角「添加账号」导入凭证，或用「客户端目录」「手机号」登录。</div></td></tr>`;
       renderAccChips(list);
@@ -877,7 +968,7 @@
     if (!rows.length) {
       accRows.clear();
       // 两种空态要分开：「池子空」和「筛选没命中」的下一步动作完全不同。
-      tbody.innerHTML = `<tr><td colspan="12"><div class="empty">
+      tbody.innerHTML = `<tr><td colspan="9"><div class="empty">
         <div class="big">没有匹配的账号</div>
         当前筛选下 ${list.length} 个号里没有命中的。
         <button class="btn mini" id="accClearFilter" type="button">清除筛选</button></div></td></tr>`;
@@ -2232,7 +2323,8 @@
       }
       tbody.innerHTML = rows.map((row) => {
         if (!row.audit) {
-          return `<tr><td>${esc(row.nickname || row.uid)}</td><td colspan="11" class="hint bad">${esc(row.error || "读取失败")}</td></tr>`;
+          // 前面已经吃掉一列（账号名），这里只需补齐剩余的 9 列。
+          return `<tr><td>${esc(row.nickname || row.uid)}</td><td colspan="9" class="hint bad">${esc(row.error || "读取失败")}</td></tr>`;
         }
         const a = row.audit;
         const src = (key) => (a.sources || []).find((s) => s.key === key) || {};

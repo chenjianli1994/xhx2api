@@ -257,3 +257,118 @@ func TestLoadDirSkipsBrokenFile(t *testing.T) {
 		t.Fatalf("好账号应当仍被加载，got %d", len(auths))
 	}
 }
+
+func TestBuildAuthRestoresRefreshedAtAndSessionCapped(t *testing.T) {
+	// Parse 走 JSON 解码路径（bool 已是原生 bool）。
+	raw := `{"uid":"u-1","access_token":"tok","refresh_token":"r","refreshed_at":"2026-12-14T10:00:00Z","session_capped":true}`
+	a, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if a.RefreshedAt != "2026-12-14T10:00:00Z" {
+		t.Fatalf("refreshed_at = %q，重启后最后续期时刻会丢", a.RefreshedAt)
+	}
+	if !a.SessionCapped {
+		t.Fatal("session_capped 未还原（残票重启后会重新触发续期风暴）")
+	}
+	// claims 路径的值是 json.RawMessage：boolOf 必须先解包，否则永远读成 false。
+	b, err := buildAuth(map[string]any{
+		"uid":            "u-2",
+		"access_token":   "tok",
+		"session_capped": json.RawMessage(`"true"`),
+	})
+	if err != nil {
+		t.Fatalf("buildAuth: %v", err)
+	}
+	if !b.SessionCapped {
+		t.Fatal("json.RawMessage 形态的 session_capped 未还原成 true")
+	}
+	if b.RefreshedAt != "" {
+		t.Fatalf("缺失 refreshed_at 应为空，got %q", b.RefreshedAt)
+	}
+}
+
+func TestSaveLoadRoundTripRefreshedAt(t *testing.T) {
+	dir := t.TempDir()
+	a := &Auth{Data: Data{UID: "u-rt", AccessToken: "tok", RefreshToken: "r"}}
+	a.SetRefreshedAt(time.Date(2026, 12, 14, 9, 30, 15, 0, time.UTC))
+	if err := a.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadDir(dir)
+	if err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+	if len(loaded) != 1 {
+		t.Fatalf("加载到 %d 个账号", len(loaded))
+	}
+	if got := loaded[0].Snapshot().RefreshedAt; got != "2026-12-14T09:30:15Z" {
+		t.Fatalf("refreshed_at 往返丢失: %q", got)
+	}
+}
+
+func TestSetRefreshedAtRFC3339(t *testing.T) {
+	a := &Auth{}
+	loc := time.FixedZone("CST", 8*3600)
+	a.SetRefreshedAt(time.Date(2026, 12, 14, 18, 0, 0, 0, loc))
+	raw := a.Snapshot().RefreshedAt
+	if raw != "2026-12-14T10:00:00Z" {
+		t.Fatalf("RefreshedAt = %q, want UTC RFC3339 2026-12-14T10:00:00Z", raw)
+	}
+	parsed, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		t.Fatalf("time.Parse(RFC3339): %v", err)
+	}
+	if !parsed.Equal(time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)) {
+		t.Fatalf("解析出的时刻不对: %v", parsed)
+	}
+	a.SetRefreshedAt(time.Time{})
+	if a.Snapshot().RefreshedAt != "" {
+		t.Fatalf("零值应清空 RefreshedAt，got %q", a.Snapshot().RefreshedAt)
+	}
+}
+
+func TestSetTokensKeepsRefreshedAt(t *testing.T) {
+	a := &Auth{Data: Data{UID: "u", AccessToken: "old", RefreshToken: "ref"}}
+	a.SetRefreshedAt(time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC))
+	before := a.Snapshot().RefreshedAt
+	a.SetTokens("new", "new-ref", time.Now().Add(48*time.Hour).UnixMilli())
+	if got := a.Snapshot().RefreshedAt; got != before {
+		t.Fatalf("SetTokens 改写了 RefreshedAt: %q → %q", before, got)
+	}
+}
+
+func TestBoolOfForms(t *testing.T) {
+	cases := []struct {
+		name string
+		in   any
+		want bool
+	}{
+		{"bool true", true, true},
+		{"bool false", false, false},
+		{"string 1", "1", true},
+		{"string true", "true", true},
+		{"string yes", "yes", true},
+		{"string YES", "YES", true},
+		{"string 0", "0", false},
+		{"string false", "false", false},
+		{"string empty", "", false},
+		{"float 1", float64(1), true},
+		{"float 0", float64(0), false},
+		{"string 2 (not accepted)", "2", false},
+		{"raw quoted true", json.RawMessage(`"true"`), true},
+		{"raw quoted 1", json.RawMessage(`"1"`), true},
+		{"raw quoted yes", json.RawMessage(`"yes"`), true},
+		{"raw true", json.RawMessage(`true`), true},
+		{"raw 1", json.RawMessage(`1`), true},
+		{"raw false", json.RawMessage(`false`), false},
+		{"nil", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := boolOf(tc.in); got != tc.want {
+				t.Fatalf("boolOf(%#v) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}

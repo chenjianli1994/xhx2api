@@ -43,6 +43,12 @@ type accountView struct {
 	// 面板要显示「12 秒前 / 3 分钟前」，所以给时间戳而不是格式化字符串：
 	// 相对时间由前端按当前时刻现算，页面放着不动也能自己走。
 	TodayLastAt int64 `json:"today_last_at"`
+	// SpeedTokPerSec / SpeedSamples 是账号最近的流式生成速率（tok/s 中位数与
+	// 样本数）。数据来自 usage.Recorder 的纯内存采样环：重启即空，刻意不落盘，
+	// 避免把瞬时性能当成历史账目。口径是「最近 10 次流式对话
+	// completion÷上游生成耗时 的中位数」；生图与非流式调用不参与采样。
+	SpeedTokPerSec float64 `json:"speed_tok_per_sec"`
+	SpeedSamples   int     `json:"speed_samples"`
 	// Phone 是完整手机号（明文）。用户明确要求不脱敏：昵称撞名时它是唯一
 	// 一眼能分清是哪个号的信息。只随 overview 下发，不写日志、不入库。
 	Phone string `json:"phone,omitempty"`
@@ -53,8 +59,10 @@ type accountView struct {
 // accountViews 把池条目按显示顺序排好并叠加今日用量。
 func (p *Panel) accountViews(entries []pool.Entry) []accountView {
 	today := map[string]usage.AccountDay{}
+	var speed map[string]usage.SpeedStat
 	if p.cfg.Usage != nil {
 		today = p.cfg.Usage.TodayByUID()
+		speed = p.cfg.Usage.SpeedByUID()
 	}
 	ordered := p.order.Apply(entries)
 	out := make([]accountView, 0, len(ordered))
@@ -76,6 +84,10 @@ func (p *Panel) accountViews(entries []pool.Entry) []accountView {
 			if !d.LastAt.IsZero() {
 				v.TodayLastAt = d.LastAt.Unix()
 			}
+		}
+		if st, ok := speed[e.UID]; ok {
+			v.SpeedTokPerSec = st.TokPerSec
+			v.SpeedSamples = st.Samples
 		}
 		if e.UID != "" {
 			if a := p.cfg.Pool.AuthByUID(e.UID); a != nil {

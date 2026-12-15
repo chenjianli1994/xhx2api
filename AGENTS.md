@@ -67,6 +67,7 @@ OpenAI / Anthropic 兼容的多账号 LLM 网关：把上游 `raccoon-*` / `sn-*
 | 生图超时、尺寸被静默压、生图 429 | `docs/方案/生图通道.md` | `internal/server/images_fetch.go` |
 | 扣费对不上、模型倍率、免费模型 | `docs/方案/模型与计费.md` | `RATE_X1_PER_KTOKEN`、模型页 |
 | 面板保存不生效、表格丢滚动/hover | `docs/方案/面板与配置.md` | `internal/panel/app.js` |
+| 账号表列不对、速率一直「—」、有效期天数/进度条怪、调度开关不在操作列 | `docs/方案/面板与配置.md` | `internal/panel/app.js` 的 `fmtSpeed`/`fmtExpiry`/`renderSchedCell`/`accRowSig`、`internal/usage` 的 `SpeedByUID`、`internal/auth` 的 `Data.RefreshedAt`；速率样本只采流式成功（重启清空），有效期满格按 30 天 |
 | 账号权重/排序/今日积分不对、到期加成不生效 | `docs/方案/账号权重与顺序.md` | `internal/pool` 的 `weightOf` / `dueBonusLocked`、`internal/panel/accountorder.go` |
 | 会话粘性、同一对话换了账号、前缀亲和、绑定表容量 | `docs/方案/会话粘性.md` | `internal/session` 的 `Key` / `Bind` / `NotePrefix`、`cmd/server/config.go` 的 `session_sticky` 段 |
 | 出站像不像官方客户端：缺会话/请求头、旁路请求走直连、工具参数与思考链没洗、大请求体没压、错误码只剩 http 429 | `docs/方案/出站信息策略.md` | `internal/upstream` 的 `trace.go`/`request_options.go`/`proxy.go` 的 `identityFor`、`internal/prompt/sanitize_payload.go`、`internal/upstream/errcode.go` |
@@ -99,7 +100,7 @@ OpenAI / Anthropic 兼容的多账号 LLM 网关：把上游 `raccoon-*` / `sn-*
 | 已落地 | 代理与出口风控 | `docs/方案/代理与出口风控.md` | 按账号粘性出口 + 失败回落直连 5 分钟冷却；代理侧容量抖动需等待重测 |
 | 已落地 | 模型与计费 | `docs/方案/模型与计费.md` | 目录 / 别名 / 倍率已实测；**单笔扣分下限 1 分**（2026-12-08 账单 99 条：96×1、2×2、1×8，无 0 分）；**估算≠实扣**：按全量 token 估比余额差高一个数量级（缓存命中不计费），面板「今日积分」= 净增（今日获得 − 今日消耗，消耗优先取上游今日流水、缺失时用余额差反推），「今日调用」按 body 指纹折叠重发（列内只显示次数 + 最近调用相对时间）；积分列报「最近一批每日积分到期」（只算会作废的批次、天数向下取整）；`raccoon-chat-ml-5-5` 倍率按 x1 估 |
 | 已落地 | 生图通道 | `docs/方案/生图通道.md` | 9 种形态线上通过；生图单账号并发上限 10 未随对话降到 5 复核 |
-| 已落地 | 面板与配置 | `docs/方案/面板与配置.md` | 行签名增量更新 + 双保存语义；配置页按 5 个功能组分块（组头可折叠，折叠不丢提交）；操作列改内联 SVG 图标（移除「余额」「客户端领分」，签到即领分）；签到图标按今日状态着色（已签绿/未签红）；样式验证必须落到计算样式 |
+| 已落地 | 面板与配置 | `docs/方案/面板与配置.md` | 行签名增量更新 + 双保存语义；配置页按 5 个功能组分块（组头可折叠，折叠不丢提交）；操作列内联 SVG 图标、签到图标按今日状态着色；**账号表 9 列**（参考 workbuddy：账号/参与调度/状态/权重/速率(tok/s)/积分余额/本日调用/Token 有效期/操作），速率取最近 10 次成功流式的 TTFB 中位数、有效期 30 天满格 + 续期副行、积分余额带「今日 ±N」，调度开关移到第二列；样式与列改动必须落到截图验证（含 320px 卡片） |
 | 已落地 | 账号权重与顺序 | `docs/方案/账号权重与顺序.md` | 手写权重 ×（1 + 到期积分加成 + 闲置补偿）：最近一批每日积分按 6h/1d/3d/7d 分档 +12/8/5/3（0 可关档），净增倍率已移除；`weighted_random` 与 `smooth_weighted` 共用同一 `weightOf`；装配期归一修掉 `least_in_flight`/`weighted` 长期失效；显示顺序只排副本不改调度 |
 | 已落地 | 会话粘性 | `docs/方案/会话粘性.md` | 显式头 / body 会话字段 → 消息前缀指纹推导会话键，TTL 30m 滑动续期；绑定表与前缀表共用 4096 上限，触顶先清过期再按最旧淘汰；`enabled`/`prefix_affinity`/`max_bindings` 需重启；单进程内存、不跨实例共享 |
 | 只读取证 | 官方客户端探测 | `docs/方案/官方客户端探测.md` | 解包 1.2.7 + 改道录制，确认对话由 box-agent 以 openai-python SDK（`AsyncOpenAI/Python 2.8.0` + 全套 `X-Stainless-*`）走 HTTP/1.1 发出，页面接口另走 Electron 浏览器头；无代码落地 |

@@ -124,50 +124,54 @@ type Config struct {
 	DueWeight1D float64
 	DueWeight3D float64
 	DueWeight7D float64
-	StateFile     string
+	StateFile   string
 }
 
 // Entry 是对外（面板）的账号视图。
 type Entry struct {
-	UID           string  `json:"uid"`
-	Nickname      string  `json:"nickname"`
-	Disabled      bool    `json:"disabled"`
-	Paused        bool    `json:"paused"`
-	CooldownUntil int64   `json:"cooldown_until"` // unix 秒；0 = 不在冷却
-	CooldownKind  string  `json:"cooldown_kind,omitempty"`
-	CooldownNote  string  `json:"cooldown_note,omitempty"`
-	BreakerUntil  int64   `json:"breaker_until"`
-	DegradeUntil  int64   `json:"degrade_until"`
-	FailCount     int     `json:"fail_count"`
-	InFlight      int     `json:"in_flight"`
-	Credits       int64   `json:"credits"`
-	CreditAt      string  `json:"credit_at,omitempty"`
+	UID           string `json:"uid"`
+	Nickname      string `json:"nickname"`
+	Disabled      bool   `json:"disabled"`
+	Paused        bool   `json:"paused"`
+	CooldownUntil int64  `json:"cooldown_until"` // unix 秒；0 = 不在冷却
+	CooldownKind  string `json:"cooldown_kind,omitempty"`
+	CooldownNote  string `json:"cooldown_note,omitempty"`
+	BreakerUntil  int64  `json:"breaker_until"`
+	DegradeUntil  int64  `json:"degrade_until"`
+	FailCount     int    `json:"fail_count"`
+	InFlight      int    `json:"in_flight"`
+	Credits       int64  `json:"credits"`
+	CreditAt      string `json:"credit_at,omitempty"`
 	// CreditExpire / CreditExpirePoints 是「最近一批每日积分到期」的快照：
 	// 到期时刻（unix 秒）与那一刻会作废的积分额（只算每日批次，不含奖励/充值）。
 	// 上游 balance 不返回到期时间，只能从 bills 的 expire_at 反推，所以这里只是
 	// 上一次刷新时的观测值——过期不清理，面板按 now 判断是否已过去。
-	CreditExpire       int64 `json:"credit_expire,omitempty"`
-	CreditExpirePoints int64 `json:"credit_expire_points,omitempty"`
-	CheckedIn     string  `json:"checked_in"`
-	LastError     string  `json:"last_error,omitempty"`
-	LastUsed      int64   `json:"last_used"`
-	LastSuccess   int64   `json:"last_success"`
-	Total         int64   `json:"total"`
-	Success       int64   `json:"success"`
-	Fail          int64   `json:"fail"`
-	AvgLatencyMS  int64   `json:"avg_latency_ms"`
-	SessionDead   int     `json:"session_dead"`
+	CreditExpire       int64  `json:"credit_expire,omitempty"`
+	CreditExpirePoints int64  `json:"credit_expire_points,omitempty"`
+	CheckedIn          string `json:"checked_in"`
+	LastError          string `json:"last_error,omitempty"`
+	LastUsed           int64  `json:"last_used"`
+	LastSuccess        int64  `json:"last_success"`
+	Total              int64  `json:"total"`
+	Success            int64  `json:"success"`
+	Fail               int64  `json:"fail"`
+	AvgLatencyMS       int64  `json:"avg_latency_ms"`
+	SessionDead        int    `json:"session_dead"`
 	// Weight 是当前生效的权重（闲置补偿 + 到期积分紧迫度加成 + 1 的底数，
 	// 最后乘手写权重），weighted_random / smooth_weighted 两个策略都按它抽样/累加。
 	Weight       float64 `json:"weight"`
 	WeightManual float64 `json:"weight_manual"`
 	// CreditDueTier 是当前命中的到期档位（0 = 未落档 / 无批次，6/24/72/168 小时），
 	// 由 weightOf 用同一个 dueTier 判定，面板据此说明「为什么这个号权重更高」。
-	CreditDueTier int `json:"credit_due_tier"`
-	ExpiresAt     int64   `json:"expires_at"`
-	ImportedAt    string  `json:"imported_at,omitempty"`
-	FilePath      string  `json:"file,omitempty"`
-	HasRefresh    bool    `json:"has_refresh"`
+	CreditDueTier int    `json:"credit_due_tier"`
+	ExpiresAt     int64  `json:"expires_at"`
+	ImportedAt    string `json:"imported_at,omitempty"`
+	FilePath      string `json:"file,omitempty"`
+	HasRefresh    bool   `json:"has_refresh"`
+	// RefreshedAt / SessionCapped 把 auth 侧的续期时刻与残票标记透传到面板，
+	// 面板展示 Token 状态时无需回查账号文件或再次加锁。
+	RefreshedAt   string `json:"refreshed_at,omitempty"`
+	SessionCapped bool   `json:"session_capped,omitempty"`
 	// DeviceBound 是上游可信设备绑定态：bound / unbound / ""（还没查过）。
 	// 只有 bound 的号才会拿到每日积分，是「签到一直没分」的唯一解释。
 	DeviceBound string `json:"device_bound,omitempty"`
@@ -988,6 +992,7 @@ func (p *Pool) List() []Entry {
 			}(),
 			ExpiresAt: snap.ExpiresAt, ImportedAt: snap.ImportedAt,
 			FilePath: a.FilePath, HasRefresh: snap.RefreshToken != "",
+			RefreshedAt: snap.RefreshedAt, SessionCapped: snap.SessionCapped,
 			DeviceBound: snap.DeviceBound,
 			Realm:       auth.RealmCN,
 		}

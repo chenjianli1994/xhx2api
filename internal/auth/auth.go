@@ -72,6 +72,8 @@ type Data struct {
 	// ExpiresAt 是 access_token 到期时刻（Unix 毫秒）；0 = 未知。
 	// 未知时不主动刷新，等上游 401 再刷（少打一次没必要的续期请求）。
 	ExpiresAt int64 `json:"expires_at,omitempty"`
+	// RefreshedAt 是最后一次续期成功的时刻；RFC3339 UTC；空表示未记录。
+	RefreshedAt string `json:"refreshed_at,omitempty"`
 
 	// 以下是最近一次查询的快照，随账号文件一起持久化，重启后面板不空表。
 	Credit    int64  `json:"credit"`
@@ -237,6 +239,18 @@ func (a *Auth) SetTokens(access, refresh string, expiresAtMs int64) {
 	if a.SessionCapped && a.ExpiresAt > time.Now().Add(sessionCapRecover).UnixMilli() {
 		a.SessionCapped = false
 	}
+}
+
+// SetRefreshedAt 记录最后一次续期成功的时刻；零值表示清空记录。
+// 统一按 UTC RFC3339 落盘，跨时区读取与前端 Date.parse 都不依赖本地时区。
+func (a *Auth) SetRefreshedAt(at time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if at.IsZero() {
+		a.RefreshedAt = ""
+		return
+	}
+	a.RefreshedAt = at.UTC().Format(time.RFC3339)
 }
 
 // SetCredit 更新积分快照与查询时间。
@@ -474,8 +488,13 @@ func buildAuth(payload map[string]any) (*Auth, error) {
 		AccessToken:  access,
 		RefreshToken: refresh,
 		ExpiresAt:    millisOf(payload["expires_at"]),
-		Credit:       int64Of(payload["credit"], payload["credits"], payload["available_points"]),
-		RegisterAt:   text(payload, "register_at", "created_at", "register_time"),
+		// 续期时刻与会话到顶标记是程序自己写回的状态：Parse 走白名单提取而非整份
+		// unmarshal，漏登它们会让重启后的面板丢掉「最后续期」与残票状态，残票还会
+		// 因为 SessionCapped 丢失而重新触发续期风暴。
+		RefreshedAt:   text(payload, "refreshed_at"),
+		SessionCapped: boolOf(payload["session_capped"]),
+		Credit:        int64Of(payload["credit"], payload["credits"], payload["available_points"]),
+		RegisterAt:    text(payload, "register_at", "created_at", "register_time"),
 		// 这三个是「程序自己写回去的状态」，读回来时也必须还原：
 		// 漏了 checked_in 会让面板在每次重启后显示「未签」（签到其实成功），
 		// 漏了 imported_at 会让「新号静默期」在重启后失效。
@@ -816,4 +835,28 @@ func floatOf(v any) (float64, bool) {
 		return f, err == nil
 	}
 	return 0, false
+}
+
+// boolOf 把 JSON 形态的布尔标量归一成 bool：bool / "true"/"1"/"yes" / 非零 float64。
+// 必须像 scalarText 一样先解包 json.RawMessage：jwtClaims 把每个 claim 存成
+// RawMessage，不先解包的话类型断言全落空，claims 路径会永远读成 false。
+func boolOf(v any) bool {
+	switch typed := v.(type) {
+	case json.RawMessage:
+		var inner any
+		if err := json.Unmarshal(typed, &inner); err != nil {
+			return false
+		}
+		return boolOf(inner)
+	case bool:
+		return typed
+	case float64:
+		return typed != 0
+	case string:
+		switch strings.ToLower(strings.TrimSpace(typed)) {
+		case "true", "1", "yes":
+			return true
+		}
+	}
+	return false
 }

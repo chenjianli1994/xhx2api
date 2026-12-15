@@ -216,6 +216,19 @@ type AccountStat struct {
 	Credits float64 `json:"credits"`
 }
 
+// speedWindow 是每个 uid 保留的最近吞吐样本数。
+//
+// 取 10：单条样本会被上游抖动、模型切换和长短回复拉偏，取最近 10 条的中位数
+// 既能抹平个别异常值，又能跟上一分钟级的账号快慢变化；窗口再大就会把换号/
+// 换模型前的旧速率长时间留在面板上。
+const speedWindow = 10
+
+// SpeedStat 是某账号最近的流式生成速率（tok/s，中位数）。
+type SpeedStat struct {
+	TokPerSec float64 `json:"tok_per_sec"`
+	Samples   int     `json:"samples"`
+}
+
 // Recorder 是并发安全的用量记录器。
 type Recorder struct {
 	mu   sync.RWMutex
@@ -233,6 +246,9 @@ type Recorder struct {
 	dirty  bool
 	// fpSeen 记「某天某账号某 body 指纹」最后一次出现时刻，用于把重发折叠出来。
 	fpSeen map[string]time.Time
+	// speed 按 uid 保留最近 speedWindow 个流式生成速率样本（tok/s）。
+	// 仅内存：重启即空，不进入 flushFile，避免把瞬时性能数据当成历史账目。
+	speed map[string][]float64
 }
 
 // 重发窗口：客户端重试通常在几秒内，超过这个时长就是用户自己又发了一遍。
@@ -248,6 +264,7 @@ func New(path string) *Recorder {
 	r := &Recorder{
 		path: path, accounts: map[string]*AccountStat{}, days: map[string]*DayBucket{},
 		accDays: map[string]map[string]*AccountDay{},
+		speed:   map[string][]float64{},
 	}
 	if path != "" {
 		_ = r.load()
@@ -342,6 +359,7 @@ func (r *Recorder) Record(ev Event) {
 			}
 		}
 	}
+	r.noteSpeedLocked(ev)
 	r.recent = append(r.recent, ev)
 	if len(r.recent) > maxRecent {
 		r.recent = r.recent[len(r.recent)-maxRecent:]
@@ -362,6 +380,59 @@ func (r *Recorder) accountDayLocked(day, uid, account string) *AccountDay {
 		m[uid] = ad
 	}
 	return ad
+}
+
+// noteSpeedLocked 把一次成功的流式生成速率记入对应 uid 的滑动窗口；调用方已持 r.mu 写锁。
+//
+// 分母只用 TTFBMS：上游 SSE 非增量，整段生成完才一次性推送，TTFBMS 即整段生成时间；
+// DurationMS 还含选号等待、重试与写出开销，用它会把速率系统性算低。
+// 生图（images）与非流式（TTFBMS==0）不具备该口径，不入样。
+//
+// 真实链路里失败请求走不到 Record：serveStream 失败直接 return，不调 recordUsage；
+// recordUsage 固定写 Status 200 且不设 ErrorKind。所以下面状态/错误两项是防御性的，
+// 只为兜住将来别的调用方把失败 Event 送进来，别当成当前会有失败事件流经此处。
+func (r *Recorder) noteSpeedLocked(ev Event) {
+	if r.speed == nil {
+		r.speed = map[string][]float64{}
+	}
+	if ev.UID == "" || ev.Status < 200 || ev.Status >= 400 || ev.ErrorKind != "" || ev.Completion <= 0 || ev.TTFBMS <= 0 {
+		return
+	}
+	if ev.Protocol != "chat" && ev.Protocol != "messages" && ev.Protocol != "responses" {
+		return
+	}
+	tokPerSec := float64(ev.Completion) * 1000 / float64(ev.TTFBMS)
+	samples := append(r.speed[ev.UID], tokPerSec)
+	if len(samples) > speedWindow {
+		samples = append([]float64(nil), samples[len(samples)-speedWindow:]...)
+	}
+	r.speed[ev.UID] = samples
+}
+
+// SpeedByUID 返回各 uid 的速率中位数（tok/s，保留 1 位小数）；无样本的 uid 不出现在 map 中。
+func (r *Recorder) SpeedByUID() map[string]SpeedStat {
+	out := map[string]SpeedStat{}
+	if r == nil {
+		return out
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for uid, samples := range r.speed {
+		n := len(samples)
+		if n == 0 {
+			continue
+		}
+		sorted := append([]float64(nil), samples...)
+		sort.Float64s(sorted)
+		var med float64
+		if n%2 == 1 {
+			med = sorted[n/2]
+		} else {
+			med = (sorted[n/2-1] + sorted[n/2]) / 2
+		}
+		out[uid] = SpeedStat{TokPerSec: math.Round(med*10) / 10, Samples: n}
+	}
+	return out
 }
 
 // AddIncome 记一笔上游**实际**到账的积分（签到 daily_grant、礼包等）。
@@ -574,6 +645,7 @@ func (r *Recorder) Reset() {
 	r.accDays = map[string]map[string]*AccountDay{}
 	r.recent = nil
 	r.fpSeen = nil
+	r.speed = map[string][]float64{}
 	r.dirty = true
 	r.mu.Unlock()
 	_ = r.Flush()
@@ -581,11 +653,11 @@ func (r *Recorder) Reset() {
 
 // flushFile 是落盘结构。
 type flushFile struct {
-	SavedAt  time.Time                          `json:"saved_at"`
-	Lifetime AccountStat                        `json:"lifetime"`
-	Accounts map[string]*AccountStat            `json:"accounts"`
-	Days     map[string]*DayBucket              `json:"days"`
-	AccDays  map[string]map[string]*AccountDay  `json:"account_days"`
+	SavedAt  time.Time                         `json:"saved_at"`
+	Lifetime AccountStat                       `json:"lifetime"`
+	Accounts map[string]*AccountStat           `json:"accounts"`
+	Days     map[string]*DayBucket             `json:"days"`
+	AccDays  map[string]map[string]*AccountDay `json:"account_days"`
 }
 
 // flushMu 串行化落盘（退出信号与周期 flusher 可能同时进来）。

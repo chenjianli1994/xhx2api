@@ -136,8 +136,8 @@
             <table class="grid" id="accounts-table">
               <thead>
                 <tr>
-                  <th>账号</th><th>积分</th><th>签到</th><th>状态</th>
-                  <th>在途</th><th>请求</th><th>今日</th><th>权重</th><th>有效期</th><th>成功率</th><th>延迟</th><th>操作</th>
+                  <th>账号</th><th>参与调度</th><th>状态</th><th>权重</th><th>速率(tok/s)</th>
+                  <th>积分余额</th><th>本日调用</th><th>Token 有效期</th><th>操作</th>
                 </tr>
               </thead>
               <tbody></tbody>
@@ -152,7 +152,7 @@
             <button class="pg" id="accNext" type="button">下一页</button>
           </div>
 
-          <p class="hint">操作列第一个是<b>调度开关</b>：关掉=不参与选号但仍会签到/续期（账号与凭证都保留）；「暂停」为临时摘流量；「解冻」清掉冷却与熔断计数；「有效期」是 access_token 到期日，剩 3 天内变黄、过期变红。</p>
+          <p class="hint">第二列<b>参与调度</b>的开关就是调度开关：关掉=不参与选号但仍会签到/续期（账号与凭证都保留）；「暂停」为临时摘流量；「解冻」清掉冷却与熔断计数；「Token 有效期」是 access_token 到期日，剩 3 天内变黄、过期变红，残票显示为会话到顶。</p>
         </div>
 
         <div class="panel" id="scheduler-panel">
@@ -256,7 +256,7 @@
         <div class="panel">
           <div class="panel-head">
             <h2>运行日志</h2>
-            <label class="switch"><input type="checkbox" id="logs-auto" checked> 自动刷新</label>
+            <label class="log-switch"><input type="checkbox" id="logs-auto" checked> 自动刷新</label>
           </div>
           <pre class="logbox" id="logbox"></pre>
         </div>
