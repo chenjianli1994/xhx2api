@@ -98,12 +98,15 @@ func int64Of(value any) (int64, bool) {
 // 不预读就会先把 200 发给客户端，等发现错误时已经改不了状态码、也没法换号重试。
 type peekReader struct {
 	src  io.ReadCloser
-	buf  bytes.Buffer // 已读出、尚未交出去的全部字节
-	head sseEvent     // 首帧解析结果
+	br   *bufio.Reader // 复用同一个 bufio：预读的字节留在它自己的缓冲里，重放时接着读
+	buf  bytes.Buffer  // 已读出、尚未交出去的全部字节
+	head sseEvent      // 首帧解析结果
 	done bool
 }
 
-func newPeekReader(src io.ReadCloser) *peekReader { return &peekReader{src: src} }
+func newPeekReader(src io.ReadCloser) *peekReader {
+	return &peekReader{src: src, br: bufio.NewReaderSize(src, 64*1024)}
+}
 
 // peekFrame 读到第一个完整 SSE 帧并解析（不消费：stream() 会把它一起吐出来）。
 func (p *peekReader) peekFrame() (sseEvent, error) {
@@ -111,10 +114,9 @@ func (p *peekReader) peekFrame() (sseEvent, error) {
 		return p.head, nil
 	}
 	p.done = true
-	reader := bufio.NewReaderSize(p.src, 64*1024)
 	var frame []string
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := p.br.ReadBytes('\n')
 		if len(line) > 0 {
 			p.buf.Write(line)
 			trimmed := strings.TrimRight(string(line), "\r\n")
@@ -130,10 +132,9 @@ func (p *peekReader) peekFrame() (sseEvent, error) {
 			break
 		}
 	}
-	// reader 里可能还有没读完的字节：全部落进 buf，重放时一起给出去。
-	if rest, err := io.ReadAll(reader); err == nil && len(rest) > 0 {
-		p.buf.Write(rest)
-	}
+	// 注意：这里绝不能 io.ReadAll 把余下的流抽干。那会把「首字节延迟」变成
+	// 「整段生成耗时」——上游明明是增量 SSE（实测 90 个块铺开 4.1 秒），
+	// 抽干后客户端只在最后收到一次性爆发，面板速率也随之失真。
 	if len(frame) == 0 {
 		p.head = sseEvent{Kind: sseSkip}
 		return p.head, nil
@@ -144,12 +145,13 @@ func (p *peekReader) peekFrame() (sseEvent, error) {
 
 // stream 返回可读流：先重放已读字节，再继续读上游。
 func (p *peekReader) stream() io.ReadCloser {
-	return &replayReader{head: bytes.NewReader(p.buf.Bytes()), src: p.src}
+	return &replayReader{head: bytes.NewReader(p.buf.Bytes()), src: p.br, closer: p.src}
 }
 
 type replayReader struct {
-	head *bytes.Reader
-	src  io.ReadCloser
+	head   *bytes.Reader
+	src    io.Reader
+	closer io.Closer
 }
 
 func (r *replayReader) Read(p []byte) (int, error) {
@@ -161,5 +163,5 @@ func (r *replayReader) Read(p []byte) (int, error) {
 
 func (r *replayReader) Close() error {
 	r.head = nil
-	return r.src.Close()
+	return r.closer.Close()
 }

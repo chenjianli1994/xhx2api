@@ -568,7 +568,7 @@
       a.uid, a.nickname, a.credits, maxCred, a.checked_in === todayStr() ? 1 : 0,
       st.text, st.cls, st.tip || "", a.cooldown_note || "", a.last_error || "",
       a.in_flight || 0, a.total || 0, a.success || 0, a.avg_latency_ms || 0,
-      agoBucket, a.has_refresh ? 1 : 0, a.disabled ? 1 : 0, a.paused ? 1 : 0,
+      agoBucket, a.has_refresh ? 1 : 0, a.has_password ? 1 : 0, a.disabled ? 1 : 0, a.paused ? 1 : 0,
       a.device_bound || "",
       // 今日调用 / 权重三件套：少了它们，勾了「今日调用」排序或调了权重之后
       // 数据变了但行不重绘（签名是行内容的唯一判据）。
@@ -721,6 +721,7 @@
     checkin: '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M8 2v4M16 2v4M3 10h18"/><path d="m9 16 2 2 4-4"/>',
     note: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
     loginClient: '<path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><path d="m10 17 5-5-5-5"/><path d="M15 12H3"/>',
+    refresh: '<polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>',
     test: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
     resume: '<polygon points="6 3 20 12 6 21 6 3"/>',
     revive: '<path d="M21 12a9 9 0 1 1-9-9"/><path d="M21 3v6h-6"/>',
@@ -761,6 +762,20 @@
     // 这条路的用处是去客户端里点「领取积分」——每日 300 只能在客户端里领
     // （验证码票据只能由客户端渲染进程内的 SDK 签发，面板复刻不出来）。
     actions.push(iconBtn("login-client", a.uid, "loginClient", "把该账号凭证写进官方客户端并重启（会替换客户端当前登录，原登录态自动备份）"));
+    // 续期凭证：账号密码登录的号用本机保存的账号密码重新登录换新票（IAM 票没有
+    // 独立 refresh_token，重登是唯一续期方式）；其余号仍用独立 refresh_token 换票。
+    // 2026-12-21 真机实测：浏览器授权 login_with_authorization_code 换票返回的
+    // refresh_token 与 access_token 是同一串，/refresh 原样退回，当前签发的账号都
+    // 不可用 refresh 续期；上游未来若下发独立票会自动可用。
+    // 按钮对每一行都显示：不可续期的号点下去由后端 400 给出原因。
+    const refreshTip = a.has_password
+      ? "续期凭证：用本机保存的账号密码重新登录一次，换取新票并落盘"
+      : a.session_capped
+        ? "续期凭证：该账号会话已到顶（残票），续期签不出新票，需重新登录或从官方客户端同步"
+        : a.has_refresh === false
+          ? "续期凭证：该账号不可续期（没有独立 refresh_token），点击会提示原因；重新用「添加账号 → 账号密码」登录并保存密码后可用续期"
+          : "续期凭证：立即用独立 refresh_token 向上游换票并落盘";
+    actions.push(iconBtn("refresh", a.uid, "refresh", refreshTip));
     // 测连通：真发一次最小对话走网关同一条上游路径。列表状态来自本地历史，
     // 一个刚导入、从没发过请求的号即使已被吊销也显示正常；user_info 又测不出
     // 「对话域被限流」，只有真的发一次 chat 才能回答「这个模型现在能不能用」。
@@ -812,7 +827,7 @@
     return `<tr data-uid="${esc(a.uid)}">
       <td class="who" data-label="账号">
         <div class="acct-name" title="${esc(a.note ? a.nickname || a.uid : "")}">${esc(a.phone || a.nickname || a.uid)}</div>
-        <div class="uid">${devTag}${esc(a.note || a.uid)}${a.has_refresh ? "" : " · 无续期令牌"}</div>
+        <div class="uid">${devTag}${esc(a.note || a.uid)}${a.has_password ? " · 可密码续期" : a.has_refresh ? "" : " · 不可续期"}</div>
       </td>
       ${renderSchedCell(a)}
       <td data-label="状态" title="${esc(st.tip || "")}"><span class="tag ${st.cls}">${esc(st.text)}</span>
@@ -2108,6 +2123,18 @@
         toast("正在推送凭证并重启客户端…", "warn");
         const r = await api(`/panel/api/accounts/${encodeURIComponent(uid)}/login-client`, { method: "POST" });
         toast(`已推送 ${who}${r.killed ? `（关闭了 ${r.killed} 个客户端进程）` : ""}${r.note ? " · " + r.note : ""}`, r.restarted === false ? "warn" : "ok");
+      } else if (act === "refresh") {
+        // 手动续期不看临期窗口：有独立 refresh_token 的号点一次就向上游换票；
+        // 账号密码登录的号点一次就用保存的账号密码重新登录换新票。
+        // 不可续期的号后端直接回 400 并由全局错误提示展示原因，走不到成功分支。
+        toast("正在续期凭证…", "warn");
+        const r = await api(`/panel/api/accounts/${encodeURIComponent(uid)}/refresh`, { method: "POST" });
+        // 续期后有效期、续期时间都变了，重拉 overview 让行重绘，否则要等下一轮轮询才看到。
+        await loadOverview();
+        const exp = r.expires_at ? fmtStamp(Number(r.expires_at)) : "未知";
+        toast(r.method === "password"
+          ? `已用账号密码重新登录 · 有效期至 ${exp}`
+          : `凭证已续期 · 有效期至 ${exp}`, "ok");
       } else if (act === "profile") {
         const r = await api(`/panel/api/accounts/${encodeURIComponent(uid)}/profile`, { method: "POST" });
         // 手机号补齐后签名会变，重拉一次 overview 让行自己重绘。
@@ -2596,13 +2623,46 @@
           login_via: (($("#sms-channel") && $("#sms-channel").value) || "iam"),
         },
       });
-      toast(`${r.updated ? "已更新" : "已导入"} ${r.account.nickname || r.account.uid}`, "ok");
+      toast(`${r.updated ? "已更新" : "已导入"} ${r.account.nickname || r.account.uid}${r.account.has_password ? " · 密码已保存，可点「续期凭证」重新登录续期" : ""}`, "ok");
       $("#sms-code").value = "";
       closeModal("modal-import");
       await loadOverview();
     } catch (err) {
       if (err.message !== "unauthorized") {
         $("#sms-status").textContent = err.message;
+        toast(err.message, "bad");
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "登录";
+    }
+  });
+
+  // ---------------------------------------------------------------- 账号密码登录
+  // 手机号支持带国际码前缀（+86 138…）；不带前缀按默认 +86 处理（由后端归一）。
+  $("#btn-pwd-login").addEventListener("click", async (e) => {
+    let phone = $("#pwd-phone").value.trim();
+    const password = $("#pwd-password").value;
+    if (!phone || !password) { toast("填手机号和密码", "warn"); return; }
+    let nation = "";
+    const m = phone.match(/^\+(\d{1,4})[\s-]?(\d{6,15})$/);
+    if (m) { nation = m[1]; phone = m[2]; }
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "登录中…";
+    try {
+      const r = await api("/panel/api/login/password", {
+        method: "POST",
+        body: { phone, nation_code: nation, password },
+      });
+      $("#pwd-password").value = "";
+      $("#pwd-status").textContent = "";
+      toast(`${r.updated ? "已更新" : "已导入"} ${r.account.nickname || r.account.uid}`, "ok");
+      closeModal("modal-import");
+      await loadOverview();
+    } catch (err) {
+      if (err.message !== "unauthorized") {
+        $("#pwd-status").textContent = err.message;
         toast(err.message, "bad");
       }
     } finally {
@@ -2709,7 +2769,8 @@
       state.device.id = r.id;
       state.device.url = r.url;
       // 浏览器可能拦截弹窗；拦了也不影响——用户可以用「复制授权链接」。
-      const win = window.open(r.url, "_blank", "noopener");
+      // 不传 noopener：带它时 window.open 恒返回 null，会把「已打开」误报成「被拦截」。
+      const win = window.open(r.url, "_blank");
       status.textContent = win ? "已打开授权页，等待完成…" : "弹窗被拦截，请点「复制授权链接」手动打开";
       state.device.timer = setInterval(() => pollDevice(r.id), 2000);
     } catch (e) {

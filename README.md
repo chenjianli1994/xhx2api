@@ -157,9 +157,7 @@ Linux    $XDG_CONFIG_HOME/office-raccoon/agent/config/auth.json
 导入前会拿票打一次 `user_info`（幂等 GET）：既验票是否还活着，也把 IAM 主体
 （`pu-…`）换成 office 域数字 uid（不换的话同一个号会在池子里出现两行）。
 
-⚠️ 客户端那份票是 **IAM 票**（`iss=xiaohuanxiong.com/iam`，30 天有效），**不带
-`refresh_token`**——官方客户端自己也不续期，到期就重新登录。所以这条路适合
-「快速把已经登录过的机器接进来」，长期号还是走浏览器授权/手机号（能续期）。
+⚠️ 客户端那份票是 **IAM 票**（`iss=xiaohuanxiong.com/iam`，30 天有效），官方客户端自己也不续期，到期就重新登录。浏览器授权与 IAM 短信登录现在签出的**同样是 IAM 票**——IAM 没有 legacy refresh grant（官方 `accountRequests.js` 的 `refresh()` 明写并直接返回），到期都要重新登录；只有旧版非 IAM 桌面登录票（带独立 refresh_token）可续，且续期后可能被迁移成 IAM。这条路适合「快速把已经登录过的机器接进来」。
 覆盖导入同一个号时会自动继承原有的 `refresh_token` 与余额/签到快照，不会降级。
 
 额外路径（服务器/NAS 挂载、自定义安装位置）在 `config.json` 里加：

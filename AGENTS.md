@@ -63,11 +63,13 @@ OpenAI / Anthropic 兼容的多账号 LLM 网关：把上游 `raccoon-*` / `sn-*
 | 签到弹阿里云滑块「请按住滑块」、日志「人机验证拦下」 | `docs/方案/账号与积分签到.md` | `internal/clientclaim/cdp.go` 的 `solveCaptchaSlider`/`dragSlider`、`internal/clientclaim/slider_path.go`；弹窗可见性按矩形面积判（DOM 常驻） |
 | 点「领取积分」或关弹窗后客户端跳到活动页（「立即参与」卡片）、本轮没领到 | `docs/方案/账号与积分签到.md` | `internal/clientclaim/claim.go` 的 `clickClaimButton`（点击前重取坐标、`Hit=false` 走元素 click）、`claimReaction`/`goneMeansNavigated`（地址变了就 `goBack`）、`internal/clientclaim/cdp.go` 的 `popupCloseJS`（关闭类按钮直接 `el.click()`） |
 | uid 是 `pu-…`、账号导入成功但请求全 400 | `docs/方案/账号与积分签到.md` | `upstream.ConfirmIAM` |
+| 账号密码登录、密码登录报错 | `docs/方案/账号与积分签到.md` | `POST /panel/api/login/password`（`panel.passwordLogin` → `upstream.LoginWithPassword`，AES 加密换票；密码+国家码+手机号存本机 `auths/*.json` 0600 供续期重登，不进日志/查询接口）；IAM 票无独立 refresh，默认 `/refresh` 不可续期，但保存密码的号点「续期凭证」走 `accountReloginWithPassword` 重新登录续 30 天 |
 | 代理连不通、出口被 403、请求变慢 | `docs/方案/代理与出口风控.md` | `internal/upstream/client.go` 的 `proxyManager` |
 | 生图超时、尺寸被静默压、生图 429 | `docs/方案/生图通道.md` | `internal/server/images_fetch.go` |
 | 扣费对不上、模型倍率、免费模型 | `docs/方案/模型与计费.md` | `RATE_X1_PER_KTOKEN`、模型页 |
 | 面板保存不生效、表格丢滚动/hover | `docs/方案/面板与配置.md` | `internal/panel/app.js` |
-| 账号表列不对、速率一直「—」、有效期天数/进度条怪、调度开关不在操作列 | `docs/方案/面板与配置.md` | `internal/panel/app.js` 的 `fmtSpeed`/`fmtExpiry`/`renderSchedCell`/`accRowSig`、`internal/usage` 的 `SpeedByUID`、`internal/auth` 的 `Data.RefreshedAt`；速率样本只采流式成功（重启清空），有效期满格按 30 天 |
+| 账号表列不对、速率一直「—」、有效期天数/进度条怪、调度开关不在操作列、刷新无效 | `docs/方案/面板与配置.md` | `internal/panel/app.js` 的 `fmtSpeed`/`fmtExpiry`/`renderSchedCell`/`accRowSig`、`internal/panel/accountrefresh.go`（POST /panel/api/accounts/{uid}/refresh）；速率只采流式成功，有效期满格 30 天；2026-12-21 真机：浏览器授权换票 refresh==access，同串占位不能续期；占位串/无独立凭证 400，判据 `CanRefresh`（refresh 非空且≠access） |
+| 想要可续期凭证、长期自动续期、浏览器授权后刷新仍无效 | `docs/方案/账号与积分签到.md` | 2026-12-21 17:31 真机：浏览器授权换票 refresh==access 同串，`/refresh` 原样退回；`CanRefresh`=refresh 非空且≠access。重新登录可换新 30 天票：账号密码登录保存凭据（`has_password`），面板「续期凭证」用已保存账号密码重登（`accountReloginWithPassword`，返回 `method:"password"`）；未保存密码的号到期需手工重新登录/授权 |
 | 账号权重/排序/今日积分不对、到期加成不生效 | `docs/方案/账号权重与顺序.md` | `internal/pool` 的 `weightOf` / `dueBonusLocked`、`internal/panel/accountorder.go` |
 | 会话粘性、同一对话换了账号、前缀亲和、绑定表容量 | `docs/方案/会话粘性.md` | `internal/session` 的 `Key` / `Bind` / `NotePrefix`、`cmd/server/config.go` 的 `session_sticky` 段 |
 | 出站像不像官方客户端：缺会话/请求头、旁路请求走直连、工具参数与思考链没洗、大请求体没压、错误码只剩 http 429 | `docs/方案/出站信息策略.md` | `internal/upstream` 的 `trace.go`/`request_options.go`/`proxy.go` 的 `identityFor`、`internal/prompt/sanitize_payload.go`、`internal/upstream/errcode.go` |
@@ -95,12 +97,12 @@ OpenAI / Anthropic 兼容的多账号 LLM 网关：把上游 `raccoon-*` / `sn-*
 
 | 状态 | 方案 | 设计文档 | 当前结论 / 缺口 |
 | --- | --- | --- | --- |
-| 已落地 | 上游契约与实测基线 | `docs/方案/上游契约与实测基线.md` | 额度改写 / 错误分类 / 流式终态 / 并发闸都有回归测试；**上游 SSE 非增量**（整段生成后一次性推送，`ttfb_ms` 即整段生成时间，吞吐按 `completion/ttfb` 算）；遇到新上游行为先在此登记再改代码 |
-| 部分落地 | 账号与积分签到 | `docs/方案/账号与积分签到.md` | 导入、签到、设备绑定可用；**签到不看禁用**（禁用只挡选号；`include_disabled_in_tasks` 只管保活/刷余额）；保活跳过分清无票（`no_refresh`）与未到窗口；每日积分须客户端主动领取（面板「签到」先查后领，约 30 秒/号；`checkin_via_client` 让定时签到也走客户端），点按钮前 `elementFromPoint` 校验、被弹窗盖住先关窗重试、**阿里云滑块自动拖动**（真鼠标序列 + 34–46 段 ease-out 轨迹，实测拖过去即出票到账），拖不过才关窗重试 3 次；两号间持锁随机停 20–30 秒；账号列主行完整手机号 + 第二行备注；扫码登录 `/login/mp` 仍 404 |
+| 已落地 | 上游契约与实测基线 | `docs/方案/上游契约与实测基线.md` | 额度改写 / 错误分类 / 流式终态 / 并发闸都有回归测试；**上游 SSE 是增量的**，2026-12-21 修掉 `internal/upstream/wire.go` 的 `peekReader.peekFrame` 用 `io.ReadAll` 抽干整条流（表现为「首字节=整段生成完成」）；吞吐按 `completion/(duration_ms−ttfb_ms)` 算；遇到新上游行为先在此登记再改代码 |
+| 部分落地 | 账号与积分签到 | `docs/方案/账号与积分签到.md` | 导入、签到、设备绑定可用；**签到不看禁用**（禁用只挡选号；`include_disabled_in_tasks` 只管保活/刷余额）；保活跳过分清无票（`no_refresh`）与未到窗口；每日积分须客户端领取（「签到」约 30 秒/号；`checkin_via_client` 让定时签到也走客户端），点前校验命中、被盖先关窗、**阿里云滑块自动拖动**，拖不过重试 3 次；号间随机停 20–30 秒；**浏览器授权换票 refresh==access 同串、/refresh 原样退回**；**账号密码登录**保存凭据，点「续期凭证」用保存密码重登换新 30 天票（`has_password`/`method:"password"`）；扫码 `/login/mp` 仍 404 |
 | 已落地 | 代理与出口风控 | `docs/方案/代理与出口风控.md` | 按账号粘性出口 + 失败回落直连 5 分钟冷却；代理侧容量抖动需等待重测 |
 | 已落地 | 模型与计费 | `docs/方案/模型与计费.md` | 目录 / 别名 / 倍率已实测；**单笔扣分下限 1 分**（2026-12-08 账单 99 条：96×1、2×2、1×8，无 0 分）；**估算≠实扣**：按全量 token 估比余额差高一个数量级（缓存命中不计费），面板「今日积分」= 净增（今日获得 − 今日消耗，消耗优先取上游今日流水、缺失时用余额差反推），「今日调用」按 body 指纹折叠重发（列内只显示次数 + 最近调用相对时间）；积分列报「最近一批每日积分到期」（只算会作废的批次、天数向下取整）；`raccoon-chat-ml-5-5` 倍率按 x1 估 |
 | 已落地 | 生图通道 | `docs/方案/生图通道.md` | 9 种形态线上通过；生图单账号并发上限 10 未随对话降到 5 复核 |
-| 已落地 | 面板与配置 | `docs/方案/面板与配置.md` | 行签名增量更新 + 双保存语义；配置页按 5 个功能组分块（组头可折叠，折叠不丢提交）；操作列内联 SVG 图标、签到图标按今日状态着色；**账号表 9 列**（参考 workbuddy：账号/参与调度/状态/权重/速率(tok/s)/积分余额/本日调用/Token 有效期/操作），速率取最近 10 次成功流式的 TTFB 中位数、有效期 30 天满格 + 续期副行、积分余额带「今日 ±N」，调度开关移到第二列；样式与列改动必须落到截图验证（含 320px 卡片） |
+| 已落地 | 面板与配置 | `docs/方案/面板与配置.md` | 行签名增量更新 + 双保存语义；配置页 5 功能组可折叠不丢提交；操作列内联 SVG 图标（含手动「续期凭证」`/panel/api/accounts/{uid}/refresh`，占位串/无独立凭证直接 400；2026-12-21 实测浏览器授权换票亦为同串占位不可续期）；**账号表 9 列**：速率=近 10 次成功流式 `completion÷(Duration−TTFB)` 中位数、有效期 30 天满格+续期副行、积分带「今日 ±N」、调度开关在第二列；样式验证落到截图（含 320px 卡片） |
 | 已落地 | 账号权重与顺序 | `docs/方案/账号权重与顺序.md` | 手写权重 ×（1 + 到期积分加成 + 闲置补偿）：最近一批每日积分按 6h/1d/3d/7d 分档 +12/8/5/3（0 可关档），净增倍率已移除；`weighted_random` 与 `smooth_weighted` 共用同一 `weightOf`；装配期归一修掉 `least_in_flight`/`weighted` 长期失效；显示顺序只排副本不改调度 |
 | 已落地 | 会话粘性 | `docs/方案/会话粘性.md` | 显式头 / body 会话字段 → 消息前缀指纹推导会话键，TTL 30m 滑动续期；绑定表与前缀表共用 4096 上限，触顶先清过期再按最旧淘汰；`enabled`/`prefix_affinity`/`max_bindings` 需重启；单进程内存、不跨实例共享 |
 | 只读取证 | 官方客户端探测 | `docs/方案/官方客户端探测.md` | 解包 1.2.7 + 改道录制，确认对话由 box-agent 以 openai-python SDK（`AsyncOpenAI/Python 2.8.0` + 全套 `X-Stainless-*`）走 HTTP/1.1 发出，页面接口另走 Electron 浏览器头；无代码落地 |

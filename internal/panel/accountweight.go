@@ -54,6 +54,10 @@ type accountView struct {
 	Phone string `json:"phone,omitempty"`
 	// Note 是人工备注。为空时前端显示 uid（否则一行只剩手机号，老号没号就没标识）。
 	Note string `json:"note,omitempty"`
+	// HasPassword 表示账号保存了「账号密码登录」的可续期凭据（密码 + 手机号）：
+	// 面板「续期凭证」会用它们重新登录换新票，页面据此解释按钮行为与有效期的
+	// 可续期状态。只下发布尔值，密码本身永远不随接口下发。
+	HasPassword bool `json:"has_password"`
 }
 
 // accountViews 把池条目按显示顺序排好并叠加今日用量。
@@ -94,6 +98,7 @@ func (p *Panel) accountViews(entries []pool.Entry) []accountView {
 				// 手机号与备注都随会话快照下发：面板不为它们单独请求一次。
 				snap := a.Snapshot()
 				v.Phone, v.Note = snap.Phone, snap.Note
+				v.HasPassword = snap.Password != "" && snap.Phone != ""
 			}
 		}
 		out = append(out, v)

@@ -896,8 +896,10 @@ func errorText(body []byte) string {
 
 // sessionCapWindow 是「续出来的票短到这个程度就等于会话到顶」的判据。
 //
-// 正常续期给 30 天；到顶时给 1~2 分钟。留 5 分钟余量既不会误判正常票，
-// 也不会被上游把残票签成「3 分钟」这种抖动漏掉。
+// 历史实测：续期在会话到顶前后会换回一张约 30 天绝对到期的票，响应 data 里不带任何
+// expires_* 字段，新票 iat / exp / sid 与原票一致；再往后续出的票只剩 1~2 分钟，续期不会
+// 延后到期日。能不能续期看 auth.CanRefresh（有没有独立 refresh_token），不看 access 的 iss；
+// 本窗口只兜底换回残票的异常响应，留 5 分钟余量避免把上游「3 分钟」这种抖动漏掉。
 const sessionCapWindow = 5 * time.Minute
 
 // RefreshToken 无条件续期一次。
@@ -907,8 +909,11 @@ func (c *Client) RefreshToken(ctx context.Context, a *auth.Auth) error {
 }
 
 // RefreshTokenIfNeeded 仅在 skew 内将过期时续期；返回是否真的续了。
+//
+// 不可续期的号（没有独立 refresh_token）直接返回 false,nil：临期窗口内它们
+// 每个请求都过这里，报错只会刷日志，实际结果不会变。
 func (c *Client) RefreshTokenIfNeeded(ctx context.Context, a *auth.Auth, skew time.Duration) (bool, error) {
-	if !a.NeedsRefresh(skew) {
+	if !a.NeedsRefresh(skew) || !a.CanRefresh() {
 		return false, nil
 	}
 	return c.refresh(ctx, a)
@@ -919,6 +924,12 @@ func (c *Client) refresh(ctx context.Context, a *auth.Auth) (bool, error) {
 	refreshToken := a.RefreshTokenValue()
 	if refreshToken == "" {
 		return false, &Error{Kind: ErrClient, Status: 400, Msg: "该账号没有 refresh_token，无法续期，请重新登录"}
+	}
+	// 旧版面板把 IAM access 原样抄进 refresh_token 字段当占位；2026-12-21 真机复核，
+	// 浏览器授权换票返回的 refresh_token 也与 access 相同，打上游只会原样退回同一张票。
+	// 只有与 access 不同的独立 refresh_token 才放行，别让占位串冒充续期凭证。
+	if refreshToken == a.JWT() {
+		return false, &Error{Kind: ErrClient, Status: 400, Msg: "该账号没有独立的 refresh_token（与 access_token 相同），上游没有续期授权，无法续期；到期需重新登录"}
 	}
 	key := a.UID + "|" + refreshToken
 	c.flightMu.Lock()
@@ -944,6 +955,12 @@ func (c *Client) refresh(ctx context.Context, a *auth.Auth) (bool, error) {
 	c.flightMu.Unlock()
 
 	token, refresh, exp, uid, err := c.refreshOnce(ctx, a)
+	// 上游把原凭证原样退回（access 与 refresh 都与旧值相同，或 refresh 缺省沿用旧值）不是续期成功：
+	// 2026-12-15 与 2026-12-21 实测都是这样，写 RefreshedAt 会让面板误以为延了期。
+	// 只有上游换回新的 access_token（或至少轮换了 refresh_token）才算续期成功。
+	if err == nil && token == a.JWT() && (refresh == "" || refresh == refreshToken) {
+		err = &Error{Kind: ErrClient, Status: 400, Msg: "上游把原凭证原样退回（access 与 refresh 都没变），未签发新票；该 refresh_token 没有续期效力，需重新登录"}
+	}
 	if err == nil {
 		// 会话到顶：续期本身回了 200，但换回来的票只活一两分钟——exp 被钳在
 		// 上游 IAM 会话的绝对上限（实测 30 天）。2026-11-26 两个号都这样死：
@@ -951,7 +968,7 @@ func (c *Client) refresh(ctx context.Context, a *auth.Auth) (bool, error) {
 		//
 		// 不识别它的代价很具体：请求路径按 RefreshSkew（默认 10 分钟）判临期，
 		// 而残票永远短于 skew ⇒ **每个请求都续一次**，而结果永远不变。
-		// 阈值取 5 分钟：正常续期给的是 30 天，落进来只可能是到顶残票。
+		// 阈值取 5 分钟：健康会话续出的票剩余远多于 5 分钟，落进来只剩 1~2 分钟的只可能是到顶残票。
 		eff := exp
 		if eff <= 0 {
 			eff = auth.JWTExpiry(token)

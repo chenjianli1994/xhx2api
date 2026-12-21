@@ -156,6 +156,8 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/login/sms/config", p.withAuth(p.smsConfig))
 	p.mux.HandleFunc("POST /panel/api/login/sms/send", p.withAuth(p.smsSend))
 	p.mux.HandleFunc("POST /panel/api/login/sms/verify", p.withAuth(p.smsLogin))
+	// 账号密码登录：与短信登录并列，换到的是 IAM 票（能否续期看上游有没有下发独立 refresh_token）。
+	p.mux.HandleFunc("POST /panel/api/login/password", p.withAuth(p.passwordLogin))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.withAuth(p.accountDisable))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/enable", p.withAuth(p.accountEnable))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/pause", p.withAuth(p.accountPause))
@@ -167,6 +169,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/profile", p.withAuth(p.accountProfile))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/note", p.withAuth(p.accountNote))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/login-client", p.withAuth(p.accountLoginClient))
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/refresh", p.withAuth(p.accountRefreshToken))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/bind-device", p.withAuth(p.accountBindDevice))
 	p.mux.HandleFunc("POST /panel/api/accounts/bind-device-all", p.withAuth(p.accountsBindDeviceAll))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/test", p.withAuth(p.accountTest))
@@ -651,10 +654,12 @@ func looksLikeCallback(content string) bool {
 
 // mergeExisting 让「覆盖导入」不丢能力。
 //
-// 场景：同一个号先用浏览器授权导入（有 refresh_token，可续期），后来又用
-// 「客户端目录」扫了一次（IAM 票，不带 refresh_token）。直接覆盖会让账号
+// 场景：同一个号先导入了带独立 refresh_token 的凭证（上游若下发；2026-12-21 实测
+// 浏览器授权换票也只回与 access 相同的串），后来又用「客户端目录」扫了一次
+// （IAM 票，不带 refresh_token）。直接覆盖会让账号
 // 从「能续期」退化成「30 天后失效」——这不是用户的本意，他只想刷新票。
-// 所以新凭证缺 refresh_token 时沿用旧的。
+// 所以新凭证缺 refresh_token 时沿用旧的，但只沿用真正能续期的旧值：旧版把
+// IAM access 抄进 refresh_token 字段的占位串（两串相同）会冒充续期凭证。
 func mergeExisting(account *auth.Auth, existing *auth.Auth) {
 	if existing == nil {
 		return
@@ -662,14 +667,28 @@ func mergeExisting(account *auth.Auth, existing *auth.Auth) {
 	if existing.FilePath != "" {
 		account.FilePath = existing.FilePath
 	}
-	if account.RefreshToken == "" {
-		if refresh := existing.RefreshTokenValue(); refresh != "" {
-			account.RefreshToken = refresh
-		}
+	if account.RefreshToken == "" && existing.CanRefresh() {
+		account.RefreshToken = existing.RefreshTokenValue()
 	}
 	snap := existing.Snapshot()
 	if account.Nickname == "" {
 		account.Nickname = snap.Nickname
+	}
+	// 人工备注与邮箱是用户/资料填的，不是凭证本身带来的：覆盖导入时必须留下，
+	// 否则「贴新票覆盖旧号」会把备注清空（2026-12-21 从 magpie 覆盖 8299378 实测踩到）。
+	if account.Note == "" {
+		account.Note = snap.Note
+	}
+	// 账号密码登录保存的登录凭据同理：重复导入 / 重新登录拿到的凭证里没有密码，
+	// 不能因此把已保存密码丢掉（「续期凭证」会失效）；新登录带了新密码时以新的为准。
+	if account.Password == "" {
+		account.Password = snap.Password
+	}
+	if account.NationCode == "" {
+		account.NationCode = snap.NationCode
+	}
+	if account.Email == "" {
+		account.Email = snap.Email
 	}
 	// 快照字段一起沿用：这些是「查询结果」不是「凭证」，覆盖导入时新对象里
 	// 恒为空，不沿用就会把余额/签到状态/进池时间全抹掉（实测踩过：导入后
@@ -847,6 +866,7 @@ func (p *Panel) accountPriority(w http.ResponseWriter, r *http.Request) {
 // claimDailyFn 是 clientclaim.ClaimDaily 的间接层：单测要能替换掉「重启客户端＋点按钮」
 // 这一段（那需要真 GUI），否则这条分支永远测不到。生产路径就是 ClaimDaily 本身。
 var claimDailyFn = clientclaim.ClaimDaily
+
 func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	a := p.cfg.Pool.AuthByUID(uid)

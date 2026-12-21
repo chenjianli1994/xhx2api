@@ -991,7 +991,7 @@ func (p *Pool) List() []Entry {
 				return p.dueTier(left)
 			}(),
 			ExpiresAt: snap.ExpiresAt, ImportedAt: snap.ImportedAt,
-			FilePath: a.FilePath, HasRefresh: snap.RefreshToken != "",
+			FilePath: a.FilePath, HasRefresh: a.CanRefresh(),
 			RefreshedAt: snap.RefreshedAt, SessionCapped: snap.SessionCapped,
 			DeviceBound: snap.DeviceBound,
 			Realm:       auth.RealmCN,

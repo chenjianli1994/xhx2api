@@ -258,12 +258,70 @@ func (p *Panel) smsLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// passwordLogin 用手机号 + 密码换票（网页端同款 IAM 密码接口）。
+//
+// 密码按用户要求保存在本机账号文件 auths/*.json（0600，不入库），供面板
+// 「续期凭证」用同一份账号密码重新登录换新票——IAM 票没有可用的独立
+// refresh_token；密码不进日志，也不随任何面板查询接口下发。
+func (p *Panel) passwordLogin(w http.ResponseWriter, r *http.Request) {
+	var payload struct {
+		Phone      string `json:"phone"`
+		NationCode string `json:"nation_code"`
+		Password   string `json:"password"`
+	}
+	if err := decodeJSON(r, &payload); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	phone := strings.TrimSpace(payload.Phone)
+	if phone == "" {
+		writeErr(w, http.StatusBadRequest, "手机号为空")
+		return
+	}
+	if payload.Password == "" {
+		writeErr(w, http.StatusBadRequest, "密码为空")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	account, err := p.cfg.Upstream.LoginWithPassword(ctx, payload.NationCode, phone, payload.Password)
+	if err != nil {
+		// 上游文案可能含内部信息，但密码是请求方自己填的，错误里不会回显密码本身。
+		writeErr(w, smsStatus(err), err.Error())
+		return
+	}
+	// 保存「账号密码登录」的登录凭据，专供续期重登；密码不进 auth 的对外
+	// 快照字段（accountView/pool.Entry 都不带它），只在账号文件里有。
+	account.Password = payload.Password
+	if account.NationCode == "" {
+		account.NationCode = payload.NationCode
+	}
+	updated := p.cfg.Pool.AuthByUID(account.UID) != nil
+	if err := p.admitQuiet(account); err != nil {
+		writeErr(w, http.StatusInternalServerError, "入池失败: "+err.Error())
+		return
+	}
+	if p.cfg.Logs != nil {
+		p.cfg.Logs.Add("密码登录成功：" + account.Nickname + "（" + account.UID + "）")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "updated": updated,
+		"account": map[string]any{
+			"uid": account.UID, "nickname": account.Nickname,
+			"expires_at":   account.ExpiresAtValue(),
+			"has_refresh":  account.CanRefresh(),
+			"has_password": account.Password != "" && account.Phone != "",
+		},
+	})
+}
+
 // smsStatus 把上游哨兵错误映射成 HTTP 状态码：
 // 参数/验证码类都是 400（用户改一下再试），其余按 502（上游问题）。
 func smsStatus(err error) int {
 	switch {
 	case errors.Is(err, upstream.ErrCaptchaRejected),
 		errors.Is(err, upstream.ErrSmsCodeRejected),
+		errors.Is(err, upstream.ErrPasswordRejected),
 		errors.Is(err, upstream.ErrPhoneRejected):
 		return http.StatusBadRequest
 	}

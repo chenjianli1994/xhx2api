@@ -54,19 +54,26 @@ var ErrNoIdentity = errors.New("账号缺少 uid，且无法从 access_token 解
 
 // Data 是可序列化字段。单独拆出来是为了 Snapshot 能拷值而不拷锁。
 type Data struct {
-	UID          string `json:"uid"`
-	Nickname     string `json:"nickname,omitempty"`
-	Email        string `json:"email,omitempty"`
+	UID      string `json:"uid"`
+	Nickname string `json:"nickname,omitempty"`
+	Email    string `json:"email,omitempty"`
 	// Phone 是上游 user_info 里的手机号（明文，与上游返回一致）。
 	//
 	// 只写进 auths/*.json（不入库、日志不打），面板主行直接显示完整号——
-	// 昵称撞名时它是唯一能一眼分清是哪个号的东西。它不是登录标识，别拿它当凭证。
+	// 昵称撞名时它是唯一能一眼分清是哪个号的东西。不是可直接换票的凭证；
+	// 仅「账号密码登录」的账号在续期时把它当登录标识用。
 	Phone string `json:"phone,omitempty"`
 	// Note 是人工备注（例如「主力号」「公司报销」）。
 	//
 	// 存在账号文件里而不是面板 localStorage：换一台机器打开面板也该看到同一套
 	// 备注，而且行渲染拿到的就是同一份快照，不用额外请求。
 	Note string `json:"note,omitempty"`
+	// Password / NationCode 是「账号密码登录」时用户填入的登录凭据，由用户明确
+	// 要求保存在本机 auths/*.json（0600，不入库）。用途只有一个：面板「续期凭证」
+	// 用已保存的账号密码重新登录一次换新票——密码登录签发的 IAM 票没有独立
+	// refresh_token，所以只能重登。密码不进日志、不随任何面板查询接口下发。
+	Password     string `json:"password,omitempty"`
+	NationCode   string `json:"nation_code,omitempty"`
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token,omitempty"`
 	// ExpiresAt 是 access_token 到期时刻（Unix 毫秒）；0 = 未知。
@@ -162,8 +169,17 @@ func (a *Auth) ExpiresAtValue() int64 {
 // Realm 返回地区；小浣熊恒 cn。
 func (a *Auth) Realm() string { return RealmCN }
 
-// CanRefresh 报告是否有刷新凭证。
-func (a *Auth) CanRefresh() bool { return a.RefreshTokenValue() != "" }
+// CanRefresh 报告该账号是否带着独立的续期凭证。
+//
+// 判据只有一条：refresh_token 非空且与 access_token 不同（不看 iss）。
+// 2026-12-21 17:31 真机复核：浏览器授权 login_with_authorization_code 换票返回的
+// refresh_token 与 access_token 是同一串，POST /refresh 原样退回同一张票，不能续期。
+// 客户端目录 / IAM 短信登录没有 refresh_token；旧版面板曾把 access 原样抄进
+// refresh_token 字段当占位——两串相同，不是续期凭证，不能算可续期。
+func (a *Auth) CanRefresh() bool {
+	refresh := a.RefreshTokenValue()
+	return refresh != "" && refresh != a.JWT()
+}
 
 // SessionCappedValue 报告会话是否已到上游的绝对上限。
 func (a *Auth) SessionCappedValue() bool {
@@ -514,6 +530,10 @@ func buildAuth(payload map[string]any) (*Auth, error) {
 		// phone 2026-12-08 踩过：账号行主显示手机号，重启后全变成 uid。
 		Phone: text(payload, "phone", "mobile"),
 		Note:  text(payload, "note", "remark"),
+		// 密码登录账号保存的登录凭据：Parse 是白名单提取，漏登会让重启后
+		// 「续期凭证」找不到密码，只能退回不可续期。
+		Password:   text(payload, "password"),
+		NationCode: text(payload, "nation_code", "nationCode"),
 	}}
 	if a.ExpiresAt == 0 {
 		a.ExpiresAt = JWTExpiry(access)
@@ -654,6 +674,30 @@ func JWTExpiry(token string) int64 {
 		return 0
 	}
 	return int64(seconds * 1000)
+}
+
+// JWTIssuer 解码 JWT 的 iss（不验签）；不是 JWT 或没有 iss 时返回空。
+func JWTIssuer(token string) string {
+	claims := jwtClaims(token)
+	if claims == nil {
+		return ""
+	}
+	raw, ok := claims["iss"]
+	if !ok {
+		return ""
+	}
+	return scalarText(raw)
+}
+
+// IsIAMToken 报告 token 是否是 IAM 票（JWT iss 以 /iam 结尾）。
+//
+// 口径与官方客户端 shared/client/iamToken.js 的 isIamToken 一致。IAM 票本身没有
+// legacy refresh grant（桌面端 / IAM 短信登录签出不带 refresh_token；2026-12-21
+// 实测浏览器授权换票也只回与 access 相同的串）。能否续期只看 CanRefresh：上游
+// 若下发独立 refresh_token 即可续，当前签发的 IAM 票都不可续。
+func IsIAMToken(token string) bool {
+	iss := strings.TrimRight(JWTIssuer(token), "/")
+	return iss != "" && strings.HasSuffix(iss, "/iam")
 }
 
 // JWTUserID 解码 JWT 里的用户标识（依次尝试常见键）。

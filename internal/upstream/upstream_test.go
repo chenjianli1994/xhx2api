@@ -390,6 +390,32 @@ func TestPrepareAccountExchangeCode(t *testing.T) {
 	if account.UID != "99" || account.Nickname != "换码号" {
 		t.Fatalf("account = %+v", account)
 	}
+	if account.RefreshTokenValue() != "ref" || !account.CanRefresh() {
+		t.Fatalf("独立 refresh_token 应保留并可续期，得到 %q", account.RefreshTokenValue())
+	}
+}
+
+// 2026-12-21 17:31 真机：浏览器授权换票返回的 refresh_token 与 access_token 相同，
+// /refresh 原样退回。这种占位串不能留在 RefreshToken 里冒充续期凭证。
+func TestExchangeCodeDropsPlaceholderRefreshToken(t *testing.T) {
+	c, _ := fakeUpstream(t, map[string]http.HandlerFunc{
+		"/auth/login_with_authorization_code": func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{"code":0,"data":{"access_token":"same-jwt","refresh_token":"Bearer same-jwt"}}`)
+		},
+		"/auth/user_info": func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{"code":0,"data":{"id":"99","name":"换码号"}}`)
+		},
+	})
+	account, err := c.PrepareAccount(context.Background(), map[string]any{"code": "ac_same"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if account.JWT() != "same-jwt" {
+		t.Fatalf("access_token = %q", account.JWT())
+	}
+	if account.RefreshTokenValue() != "" || account.CanRefresh() {
+		t.Fatalf("同串占位 refresh_token 应丢弃，得到 %q", account.RefreshTokenValue())
+	}
 }
 
 func TestPrepareAccountExpiredCode(t *testing.T) {

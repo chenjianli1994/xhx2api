@@ -63,6 +63,8 @@ const (
 	IamSmsSendPath = "/sms/send"
 	// IamSmsLoginPath 验证码登录。
 	IamSmsLoginPath = "/auth/login/sms"
+	// IamPasswordLoginPath 手机号 + 密码登录（网页端同款，body 里手机号与密码都要加密）。
+	IamPasswordLoginPath = "/auth/login/password/phone"
 	// IamConfirmPath 确认 IAM 会话（authBase 下的端点，不是 IamBase）。
 	//
 	// 手机号登录换出来的 IAM 票默认是「已签发、未确认」：user_info 与 chat 一律回
@@ -85,6 +87,8 @@ var (
 	ErrSmsCodeRejected = errors.New("短信验证码不正确或已过期")
 	// ErrPhoneRejected 手机号本身不被接受（格式/未注册等）。
 	ErrPhoneRejected = errors.New("手机号不被接受")
+	// ErrPasswordRejected 手机号或密码不正确（密码登录专用，含账号不存在）。
+	ErrPasswordRejected = errors.New("手机号或密码不正确")
 )
 
 // EncryptCredential 复刻网页端的 `encryptCredential(value, publicKey)`。
@@ -289,6 +293,71 @@ func (c *Client) LoginWithSms(ctx context.Context, nationCode, phone, code, veri
 		UID:          auth.JWTUserID(access),
 	}}
 	return c.finishLogin(ctx, account)
+}
+
+// LoginWithPassword 用手机号 + 密码走 IAM 登录。
+//
+// 网页端把手机号与密码都用同一把内嵌密钥 AES-CFB 加密后提交（见 EncryptCredential），
+// 这里照抄请求形状。密码登录签发的仍是 IAM 票（约 30 天），上游不保证下发
+// refresh_token：返回里有就照存，没有就只存 access（CanRefresh 为 false，到期需重新登录）。
+func (c *Client) LoginWithPassword(ctx context.Context, nationCode, phone, password string) (*auth.Auth, error) {
+	nation, err := normalizeNation(nationCode)
+	if err != nil {
+		return nil, err
+	}
+	phone = normalizePhone(phone)
+	if phone == "" {
+		return nil, fmt.Errorf("%w: 手机号为空", ErrPhoneRejected)
+	}
+	if password == "" {
+		return nil, fmt.Errorf("%w: 密码为空", ErrPasswordRejected)
+	}
+	encPhone, err := EncryptCredentialDefault(phone)
+	if err != nil {
+		return nil, err
+	}
+	encPassword, err := EncryptCredentialDefault(password)
+	if err != nil {
+		return nil, err
+	}
+	data, err := c.iamCall(ctx, IamPasswordLoginPath, map[string]string{
+		"nation_code": nation,
+		"phone":       encPhone,
+		"password":    encPassword,
+	}, "账号密码登录")
+	if err != nil {
+		return nil, err
+	}
+	access := stripBearerToken(text(data, "access_token", "accessToken"))
+	if access == "" {
+		return nil, &Error{Kind: ErrServer, Status: 502, Msg: "小浣熊账号密码登录未返回 access_token"}
+	}
+	// 与短信 IAM 通道一样：密码登录签发的票默认「已签发、未确认」，
+	// 不确认的话后续 user_info/chat 全是 400 iam_confirm_required。
+	if cerr := c.ConfirmIAM(ctx, access); cerr != nil && !isEndpointMissing(cerr) {
+		return nil, fmt.Errorf("IAM 会话确认失败: %w", cerr)
+	}
+	refresh := stripBearerToken(text(data, "refresh_token", "refreshToken"))
+	if refresh == access {
+		refresh = "" // 旧占位串不是续期凭证
+	}
+	account, err := c.finishLogin(ctx, &auth.Auth{Data: auth.Data{
+		AccessToken:  access,
+		RefreshToken: refresh,
+		Nickname:     text(data, "name", "nickname"),
+		ExpiresAt:    auth.JWTExpiry(access),
+		UID:          auth.JWTUserID(access),
+	}})
+	if err != nil {
+		return nil, err
+	}
+	// 面板「续期凭证」会用保存的密码重新登录，登录标识必须随账号一起带回：
+	// 手机号与区号是这次登录实际用的规范值（资料接口可能不返回手机号）。
+	account.NationCode = nation
+	if account.Phone == "" {
+		account.Phone = phone
+	}
+	return account, nil
 }
 
 // ConfirmIAM 把 IAM 票从「已签发」推进到「可用」。
@@ -507,6 +576,9 @@ func iamBusinessError(code, message string) error {
 	switch {
 	case strings.Contains(lower, "captcha"):
 		return fmt.Errorf("%w: %s", ErrCaptchaRejected, msg)
+	case strings.Contains(lower, "password") || strings.Contains(msg, "密码") ||
+		strings.Contains(lower, "not found") || strings.Contains(msg, "不存在"):
+		return fmt.Errorf("%w: %s", ErrPasswordRejected, msg)
 	case strings.Contains(lower, "verification") || strings.Contains(lower, "code"):
 		return fmt.Errorf("%w: %s", ErrSmsCodeRejected, msg)
 	case strings.Contains(lower, "phone"):

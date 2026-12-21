@@ -384,8 +384,10 @@ func (r *Recorder) accountDayLocked(day, uid, account string) *AccountDay {
 
 // noteSpeedLocked 把一次成功的流式生成速率记入对应 uid 的滑动窗口；调用方已持 r.mu 写锁。
 //
-// 分母只用 TTFBMS：上游 SSE 非增量，整段生成完才一次性推送，TTFBMS 即整段生成时间；
-// DurationMS 还含选号等待、重试与写出开销，用它会把速率系统性算低。
+// 分母是「生成耗时」= DurationMS − TTFBMS：2026-12-21 修掉 peekReader 抽干上游流的
+// 缺陷后，上游恢复增量推送，TTFBMS 只是首帧延迟（数百毫秒），不再等于整段生成时间；
+// 用它当分母会把速率算成几百 tok/s。DurationMS 含选号等待与重试，全用它又会把速率
+// 算低，两者相减才是「模型真正在吐 token」的那段。DurationMS 缺失时退回 TTFBMS（兼容旧事件）。
 // 生图（images）与非流式（TTFBMS==0）不具备该口径，不入样。
 //
 // 真实链路里失败请求走不到 Record：serveStream 失败直接 return，不调 recordUsage；
@@ -401,7 +403,11 @@ func (r *Recorder) noteSpeedLocked(ev Event) {
 	if ev.Protocol != "chat" && ev.Protocol != "messages" && ev.Protocol != "responses" {
 		return
 	}
-	tokPerSec := float64(ev.Completion) * 1000 / float64(ev.TTFBMS)
+	genMS := ev.DurationMS - ev.TTFBMS
+	if genMS <= 0 {
+		genMS = ev.TTFBMS
+	}
+	tokPerSec := float64(ev.Completion) * 1000 / float64(genMS)
 	samples := append(r.speed[ev.UID], tokPerSec)
 	if len(samples) > speedWindow {
 		samples = append([]float64(nil), samples[len(samples)-speedWindow:]...)

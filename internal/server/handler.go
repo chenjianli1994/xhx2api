@@ -1115,7 +1115,10 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, stream io.
 	if tr != nil {
 		tr.prompt, tr.completion, tr.total = promptTokens, completionTokens, total
 	}
-	h.recordUsage(tr, upstreamModel, true, promptTokens, completionTokens, total, time.Since(started))
+	// Duration 记「从发起上游请求到流结束」的总耗时：TTFB 只是其中首帧之前那段，
+	// 速率要用 Duration−TTFB（真正的吐字时间）来算，两者口径必须同一个起点。
+	h.recordUsage(tr, upstreamModel, true, promptTokens, completionTokens, total,
+		upstreamLatency+time.Since(started))
 }
 
 // recordUsage 写用量（nil 安全）。
@@ -1199,7 +1202,6 @@ func describeErr(err error) string {
 	}
 	return upstream.WithCode(err.Error(), upstream.CodeOf(err))
 }
-
 
 // classifyErr 把任意错误归一成 pool 能理解的类别。
 func classifyErr(err error, status int, body string) pool.ErrKind {

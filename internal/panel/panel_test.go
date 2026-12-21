@@ -83,11 +83,46 @@ func TestMergeExistingPrefersIncoming(t *testing.T) {
 	}
 }
 
+// 覆盖导入只沿用真正能续期的旧 refresh_token：旧版把 IAM access 抄进
+// refresh_token 字段的占位串（两串相同）不能继承下来冒充可续期凭证。
+func TestMergeExistingIgnoresPlaceholderRefresh(t *testing.T) {
+	placeholder := &auth.Auth{Data: auth.Data{UID: "1", AccessToken: "old-iam", RefreshToken: "old-iam"}}
+	incoming := &auth.Auth{Data: auth.Data{UID: "1", AccessToken: "new-iam"}}
+	mergeExisting(incoming, placeholder)
+	if incoming.RefreshToken != "" {
+		t.Fatalf("占位串不该被沿用，得到 %q", incoming.RefreshToken)
+	}
+	if incoming.CanRefresh() {
+		t.Fatal("沿用占位串后不该变成可续期")
+	}
+
+	browser := &auth.Auth{Data: auth.Data{UID: "1", AccessToken: "old-iam", RefreshToken: "browser-refresh"}}
+	incoming2 := &auth.Auth{Data: auth.Data{UID: "1", AccessToken: "new-iam"}}
+	mergeExisting(incoming2, browser)
+	if incoming2.RefreshToken != "browser-refresh" || !incoming2.CanRefresh() {
+		t.Fatalf("独立 refresh_token 应沿用，得到 %q", incoming2.RefreshToken)
+	}
+}
+
 func TestMergeExistingNilExisting(t *testing.T) {
 	incoming := &auth.Auth{Data: auth.Data{UID: "1", AccessToken: "t"}}
 	mergeExisting(incoming, nil)
 	if incoming.AccessToken != "t" {
 		t.Fatal("nil existing 不该改动入参")
+	}
+}
+
+// TestMergeExistingKeepsNoteAndEmail 守卫「覆盖导入不丢人工备注」：
+// 新凭证里没有备注（备注不是凭证字段），直接覆盖会把「主力号」这类人工标注清空。
+func TestMergeExistingKeepsNoteAndEmail(t *testing.T) {
+	existing := &auth.Auth{Data: auth.Data{UID: "8299378", Note: "主力号", Email: "a@b.c"}}
+	incoming := &auth.Auth{Data: auth.Data{UID: "8299378", AccessToken: "new"}}
+	mergeExisting(incoming, existing)
+	if incoming.Note != "主力号" {
+		t.Fatalf("备注被抹掉了: %q", incoming.Note)
+	}
+	if incoming.Email != "a@b.c" {
+		t.Fatalf("邮箱被抹掉了: %q", incoming.Email)
 	}
 }
 

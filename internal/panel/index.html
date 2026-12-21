@@ -152,7 +152,7 @@
             <button class="pg" id="accNext" type="button">下一页</button>
           </div>
 
-          <p class="hint">第二列<b>参与调度</b>的开关就是调度开关：关掉=不参与选号但仍会签到/续期（账号与凭证都保留）；「暂停」为临时摘流量；「解冻」清掉冷却与熔断计数；「Token 有效期」是 access_token 到期日，剩 3 天内变黄、过期变红，残票显示为会话到顶。</p>
+          <p class="hint">第二列<b>参与调度</b>的开关就是调度开关：关掉=不参与选号但仍会签到/续期（账号与凭证都保留）；「暂停」为临时摘流量；「解冻」清掉冷却与熔断计数；「Token 有效期」是 access_token 到期日，剩 3 天内变黄、过期变红，残票显示为会话到顶；操作列的循环箭头按钮=续期凭证：用独立 refresh_token 向上游换一次票并落盘（没有独立票时后端 400 说明原因，不会打上游）。<b>2026-12-21 实测</b>：上游当前签发的票（含浏览器授权换票）都没有可续期的独立 refresh_token，到期需重新登录。</p>
         </div>
 
         <div class="panel" id="scheduler-panel">
@@ -305,6 +305,7 @@
         <button class="mtab" data-mode="device">浏览器授权</button>
         <button class="mtab" data-mode="client">客户端目录</button>
         <button class="mtab" data-mode="sms">手机号</button>
+        <button class="mtab" data-mode="password">账号密码</button>
       </div>
 
       <div class="mode active" id="mode-paste">
@@ -333,6 +334,9 @@
       <div class="mode" id="mode-device">
         <p class="hint">点「打开授权页」→ 登录 → 确认授权。浏览器会回跳到
           <code id="callback-base">—</code>，网关自动换票入池。</p>
+        <p class="hint">这条路换回的 access_token 有效期 30 天。<b>2026-12-21 实测</b>：换票返回的
+          <code>refresh_token</code> 与 access_token 是同一串，上游 <code>/refresh</code> 原样退回旧票，
+          <b>当前不可自动续期</b>，到期需重新授权或登录；保活任务不会给它延寿。</p>
         <p class="note">
           回跳后如果页面打不开（例如面板在服务器上、或用手机完成授权），
           <b>把地址栏那一整条链接复制到「粘贴凭证」里</b>，效果完全一样——那条链接里的 code 就是凭证。
@@ -378,11 +382,12 @@
           <label class="hint" for="sms-channel" style="white-space:nowrap">登录通道</label>
           <select id="sms-channel">
             <option value="iam">IAM（网页通道，默认）</option>
-            <option value="desktop">桌面端（会带回 refresh_token）</option>
+            <option value="desktop">桌面端（可能带回 refresh_token）</option>
           </select>
         </div>
         <p class="hint">两条通道的验证码不通用，发码用哪条、验码就得用哪条（这里会自动配对）。
-          桌面端通道额外带回 <code>refresh_token</code>，票到期前可自动续期。</p>
+          桌面端通道可能带回 <code>refresh_token</code>；只有与 access_token 不同的独立票才算续期凭证
+          （当前未确认有可用通道，2026-12-21 实测浏览器授权换回的只是同串占位）。</p>
         <p class="hint"><b>可信设备与通道无关</b>：导入后在账号池点「补绑设备」即可，
           上游只给 <code>trusted_device.bound=true</code> 的号发每日 300 分。</p>
         <p class="hint"><b>实测这个字段是死的</b>：填了上游既不落库（新号 <code>registration_attribution</code>
@@ -399,6 +404,17 @@
             <button class="btn" id="btn-sms-send-manual">用这个票据发码</button>
           </div>
         </details>
+      </div>
+
+      <div class="mode" id="mode-password">
+        <p class="hint">手机号 + 密码登录（网页端同款接口）。登录成功后会把手机号、国家码与密码保存在本机 <code>auths/</code> 账号文件（0600，不入库），供「续期凭证」重新登录换新票；密码不进日志，也不随面板查询接口下发。</p>
+        <p class="hint">密码登录签发的 IAM 票当前没有独立 <code>refresh_token</code>（浏览器授权换回的同串也不能续期），约 30 天到期后点该账号的「续期凭证」，会用保存的账号密码重新登录一次续 30 天，无需手工重登。</p>
+        <div class="field-row">
+          <input type="text" id="pwd-phone" placeholder="手机号（默认 +86）" inputmode="tel" autocomplete="username">
+          <input type="password" id="pwd-password" placeholder="密码" autocomplete="current-password">
+          <button class="btn primary" id="btn-pwd-login">登录</button>
+        </div>
+        <p class="hint" id="pwd-status"></p>
       </div>
     </div>
   </div>

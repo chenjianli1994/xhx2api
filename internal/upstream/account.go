@@ -576,14 +576,20 @@ func (c *Client) exchangeCode(ctx context.Context, code string) (*auth.Auth, err
 	if err != nil {
 		return nil, err
 	}
-	access := text(data, "access_token", "accessToken")
-	refresh := text(data, "refresh_token", "refreshToken")
+	access := stripBearerToken(text(data, "access_token", "accessToken"))
+	refresh := stripBearerToken(text(data, "refresh_token", "refreshToken"))
 	if access == "" || refresh == "" {
 		return nil, &Error{Kind: ErrServer, Status: 502, Msg: "小浣熊未返回完整凭证（access_token/refresh_token）"}
 	}
+	// 2026-12-21 17:31 真机：浏览器授权换票返回的 refresh_token 与 access_token 是
+	// 同一串，/refresh 原样退回，不是续期凭证。只存独立票，占位串丢弃，避免
+	// 覆盖导入时把它当成 old refresh 继承下来或让面板误以为带 refresh。
+	if refresh == access {
+		refresh = ""
+	}
 	account := &auth.Auth{Data: auth.Data{
-		AccessToken:  stripBearerToken(access),
-		RefreshToken: stripBearerToken(refresh),
+		AccessToken:  access,
+		RefreshToken: refresh,
 		Nickname:     text(data, "office_org_name", "office_identity"),
 		ExpiresAt:    auth.JWTExpiry(access),
 	}}

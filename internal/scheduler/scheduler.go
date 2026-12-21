@@ -20,9 +20,9 @@ package scheduler
 
 import (
 	"context"
-	"math/rand"
 	"fmt"
 	"log"
+	"math/rand"
 	"strings"
 	"sync"
 	"time"
@@ -146,12 +146,12 @@ func New(p *pool.Pool, up *upstream.Client, cfg Config) *Scheduler {
 	cfg = normalize(cfg)
 	return &Scheduler{
 		pool: p, up: up, cfg: cfg,
-		lastRun:     map[string]string{},
-		mobileDone:  map[string]bool{},
-		results:     map[string]JobResult{},
-		clientClaim: clientclaim.ClaimDaily,
-		claimMaxRetries:  3,
-		claimRetryDelay:  30 * time.Second,
+		lastRun:         map[string]string{},
+		mobileDone:      map[string]bool{},
+		results:         map[string]JobResult{},
+		clientClaim:     clientclaim.ClaimDaily,
+		claimMaxRetries: 3,
+		claimRetryDelay: 30 * time.Second,
 	}
 }
 
@@ -827,12 +827,12 @@ func (s *Scheduler) keepaliveAll(ctx context.Context) JobResult {
 			continue
 		}
 		if !a.CanRefresh() {
-			// 没有 refresh_token 的号（裸 token / IAM 通道导入）在这条路径上
-			// 永远续不了：请求都发不出去，到期就是废票。
+			// 没有独立 refresh_token 的号（裸 token / 客户端目录 / 占位串 / 浏览器授权
+			// 换来的与 access 相同的串）在这条路径上永远续不了，到期就是废票。
 			result.Skipped++
 			result.NoRefresh++
 			result.Details = append(result.Details,
-				fmt.Sprintf("%s: 没有 refresh_token，无法自动续期（到期前需用浏览器授权或桌面端通道重新登录导入）", uid))
+				fmt.Sprintf("%s: 没有独立 refresh_token，无法自动续期（到期前需重新登录或导入新凭证）", uid))
 			continue
 		}
 		// 窗口 6h，而调度按小时检查（见 runDueJobs）：窗口必须大于间隔，
