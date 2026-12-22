@@ -145,13 +145,11 @@ func TestEndToEndOutboundShape(t *testing.T) {
 	}
 }
 
-// runGzipSoftRateScenario 起一个假上游：第一次回 429（业务码 200109），其后成功，
+// runGzipSoftRateScenario 起一个假上游：第一次回 429（业务码 200109 → 账号级封禁），
 // 并记录每次出站的 Content-Encoding 与「解压后」的 body。
 //
-// TestSoftRateGzipRetryOnce（契约名 TestGzipSoftRateFallsBackOnce）与
-// TestGzipRetryDirectReplaysBody（契约名 TestGzipRetryDirectReplaysBody）共用它：
-// 两个测试看同一场景的不同面——一个看「重发次数与编码怎么变」，一个看「重放
-// 出去的 body 是否还是同一份」。合成一个测试会让失败信息混在一起，拆开更好定位。
+// 合并 fork/main 后网关对两种 429 都不再原地等待/去压重试（避免 429 计数翻倍把
+// 限流升级成封号），只有第二个请求会成功；单账号场景下调用方应当直接拿到 429。
 func runGzipSoftRateScenario(t *testing.T, bodyText string, gzipOn bool) (int, []byte, []string, [][]byte) {
 	t.Helper()
 	var mu sync.Mutex
@@ -202,53 +200,23 @@ func runGzipSoftRateScenario(t *testing.T, bodyText string, gzipOn bool) (int, [
 	return resp.StatusCode, raw, encs, bodies
 }
 
-// TestSoftRateGzipRetryOnce 守 R8：429 且本轮压过 body 时，去压重发一次。
-// 契约里这个用例叫 TestGzipSoftRateFallsBackOnce，就是本测试，不另造一份。
-//
-// 上游按「字段形状」判非官方客户端，gzip 体是强特征之一。压着 body 等 2 秒
-// 没有意义（形状不变），换号更糟（把全池拖进限流）：正确动作是去掉 gzip
-// 用同一个号立刻重发，且只重发一次。
-func TestSoftRateGzipRetryOnce(t *testing.T) {
+// TestLocked429GzipNotRetried 守合并后的 429 语义：即使本轮压过 body，
+// 账号级封禁也只打一次上游、不原地去压重试（fork/main 的设计：429 一律换号，
+// 单号池直接如实回 429，由调用方退避）。
+func TestLocked429GzipNotRetried(t *testing.T) {
 	longText := strings.Repeat("这是一段用来跨过压缩阈值的正文。", 120)
 	status, raw, encs, bodies := runGzipSoftRateScenario(t, longText, true)
-	if status != 200 {
-		t.Fatalf("去压重发后应当 200，实际 %d: %s", status, raw)
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("单账号遇到 200109 应如实回 429，实际 %d: %s", status, raw)
 	}
-	if len(encs) != 2 {
-		t.Fatalf("应当正好打两次（首发 + 去压重发一次），实际 %d", len(encs))
+	if len(encs) != 1 {
+		t.Fatalf("不应原地重试：出站次数应当只有 1，实际 %d", len(encs))
 	}
 	if encs[0] != "gzip" {
 		t.Fatalf("首发应当压缩，实际 Content-Encoding=%q", encs[0])
 	}
-	if encs[1] != "" {
-		t.Fatalf("重发必须去压，实际 Content-Encoding=%q", encs[1])
-	}
-	// 去压只换传输编码：body 必须与首发完全一致（否则模型收到的就不是同一份请求）。
-	if !bytes.Equal(bodies[0], bodies[1]) {
-		t.Fatalf("去压重发的 body 变了:\n%s\n---\n%s", bodies[0], bodies[1])
-	}
-}
-
-// TestGzipRetryDirectReplaysBody 守「去压重发是一次完整重放」：
-// 首发压过、重发不带 Content-Encoding，且重发出去的 body 与首发解压后逐字节相同
-// （含整段长正文——半截重放等于把用户的对话截断后再问一遍）。
-func TestGzipRetryDirectReplaysBody(t *testing.T) {
-	longText := strings.Repeat("这是一段用来跨过压缩阈值的正文。", 120)
-	status, raw, encs, bodies := runGzipSoftRateScenario(t, longText, true)
-	if status != 200 {
-		t.Fatalf("HTTP %d: %s", status, raw)
-	}
-	if len(bodies) != 2 {
-		t.Fatalf("重放侧只应有两次出站，实际 %d", len(bodies))
-	}
-	if encs[0] != "gzip" || encs[1] != "" {
-		t.Fatalf("编码序列必须「首发 gzip、重发无编码」，实际 %q/%q", encs[0], encs[1])
-	}
-	if len(bodies[1]) < len(longText) {
-		t.Fatalf("重放 body 被截短：%d 字节 < 正文 %d 字节", len(bodies[1]), len(longText))
-	}
-	if !bytes.Contains(bodies[1], []byte(longText)) {
-		t.Fatalf("重放 body 里找不到完整原正文，说明重放内容不是同一份请求")
+	if len(bodies) != 1 || !bytes.Contains(bodies[0], []byte(longText)) {
+		t.Fatalf("首发解压后的 body 应包含完整原正文，实际出站 %d 次", len(bodies))
 	}
 }
 
@@ -287,9 +255,9 @@ func TestGzipThresholdSkipsSmallBody(t *testing.T) {
 	}
 }
 
-// TestSoftRateRetryBudgetUnchangedWhenNotGzipped 守 R8 的另一半：
-// 没压过就没有可去的东西，仍然走「原地等一小会再重试」，不能平白多打一次上游。
-func TestSoftRateRetryBudgetUnchangedWhenNotGzipped(t *testing.T) {
+// TestSoftRateNoInPlaceRetry 守 fork/main 的 429 语义：不论是否压缩，
+// 网关都不原地等待重试；单账号池一次出站后直接回 429，避免 429 计数翻倍。
+func TestSoftRateNoInPlaceRetry(t *testing.T) {
 	var mu sync.Mutex
 	hits := 0
 	fake := func(w http.ResponseWriter, r *http.Request) {
@@ -315,16 +283,16 @@ func TestSoftRateRetryBudgetUnchangedWhenNotGzipped(t *testing.T) {
 	raw, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	elapsed := time.Since(started)
-	if resp.StatusCode != 200 {
-		t.Fatalf("HTTP %d: %s", resp.StatusCode, raw)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("单账号遇到 429 应如实回 429，实际 %d: %s", resp.StatusCode, raw)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if hits != 2 {
-		t.Fatalf("未压缩时应当仍是「首发 + 等待后重试」共 2 次，实际 %d", hits)
+	if hits != 1 {
+		t.Fatalf("不应原地重试：出站次数应当只有 1，实际 %d", hits)
 	}
-	if elapsed < chatRateRetryDelay {
-		t.Fatalf("未压缩时应当仍走 %s 的等待重试，实际只用了 %s", chatRateRetryDelay, elapsed)
+	if elapsed > 2*time.Second {
+		t.Fatalf("不应原地等待退避：耗时 %s", elapsed)
 	}
 }
 
@@ -695,8 +663,8 @@ func TestOfficialShapeNeverGzips(t *testing.T) {
 // 和上游形状落盘（trace_id）对账的接口。req 的值必须等于真实 trace id——
 // 只断言「有 req=」会让「日志里塞了个假 id」照样通过。
 //
-// 走「429 + 压过 body → 去压重发」这条分支：它一次就把 req= / shape= / biz=
-// 三件观测都打出来，而且不必等 chatRateRetryDelay（2s）。
+// 走「429 + 压过 body → 账号级封禁」这条分支：它一次就把 req= / shape= / biz=
+// 三件观测都打出来。fork/main 的 429 语义是不原地重试，单账号池直接回 429。
 func TestChatLogCarriesReqAndShape(t *testing.T) {
 	logs := &logSink{}
 	old := log.Writer()
@@ -729,9 +697,15 @@ func TestChatLogCarriesReqAndShape(t *testing.T) {
 	})
 	raw, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("去压重发后应当 200，实际 %d: %s", resp.StatusCode, raw)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("单账号 200109 应如实回 429，实际 %d: %s", resp.StatusCode, raw)
 	}
+	mu.Lock()
+	if hits != 1 {
+		mu.Unlock()
+		t.Fatalf("429 不应原地重试：上游应只被打 1 次，实际 %d", hits)
+	}
+	mu.Unlock()
 
 	reqID := resp.Header.Get("X-Request-Id")
 	if reqID == "" {
@@ -808,4 +782,3 @@ func TestShapeCaptureTraceIDMatchesRequest(t *testing.T) {
 		t.Fatalf("落盘 status = %d，期望 200", shot.Status)
 	}
 }
-

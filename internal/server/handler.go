@@ -795,14 +795,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 上游系统性截断时，3 次重试就是 3 倍成本换同一个失败。
 	truncatedRetried := false
 	excluded := map[string]bool{}
-	// gzipActive 表示「这一轮实际发出的 body 会不会被压缩」。口径是每轮按当前
-	// body 重算，而不是开场算一次：clampMaxTokens / raiseMaxTokens 都会改写 body，
-	// 长度跨过 GzipMinBytes 阈值时压缩与否就变了，用旧值会去压一个本来没压的请求
-	// （或反过来，把一个真压过的请求当成没压过、白丢一次去压重发机会）。
-	var gzipActive bool
-	// gzipRetried 表示本次客户端请求已经为压缩触发风控去压重发过一次。
-	// 只给一次：上游真在限流时，去压重发同样会被限，多试只是多烧一次额度。
-	gzipRetried := false
 	// reqID 让每条对话日志都能和请求归档（X-Request-Id）与上游形状落盘的
 	// trace_id 对上号。不自己生成：请求账本关掉时留空串，比编一个假 id 好查。
 	reqID := ""
@@ -835,7 +827,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		// 形状档位只能在账号就绪之后算：EffectiveShape 的入参是 uid，而账号是
-		// pickForRequest 才选出来的。gzipActive 依赖 shape，一起后移到这里——
+		// pickForRequest 才选出来的——
 		// 从进入本轮循环到选号之间没有任何改写 body 的步骤（clampMaxTokens /
 		// raiseMaxTokens 全在重试分支里），所以「每轮按当前 body 重算」的口径不变。
 		//
@@ -848,7 +840,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 压缩，还会在日志里打出一个不存在的档位。
 			shape = upstream.ShapeOff
 		}
-		gzipActive = shape == upstream.ShapeOff && h.cfg.Upstream.WouldGzip(body, false)
 		if tr != nil {
 			tr.uid = a.UID
 			tr.account = a.Snapshot().Nickname
@@ -861,7 +852,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 会把排队读成「上游慢」，短请求尤其失真。
 		callStart := time.Now()
 		stream, status, rawErr, cerr := h.cfg.Upstream.ChatStreamMeta(traceCtx, a, body,
-			upstream.ChatMeta{TurnTitle: req.TurnTitle, DisableGzip: gzipRetried || shape != upstream.ShapeOff})
+			upstream.ChatMeta{TurnTitle: req.TurnTitle, DisableGzip: shape != upstream.ShapeOff})
 		latency := time.Since(callStart)
 		if cerr != nil {
 			kind := classifyErr(cerr, status, string(rawErr))
@@ -902,40 +893,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			}
-			// 压缩过就先去压重发一次：上游的「检测到异常调用」按字段形状判定，
-			// gzip 体是它的强特征之一；等 2 秒没用（等再久形状还是那样），只能换形状再试。
-			// 选号口径写明白：这里**不**把 a.UID 塞进 excluded，也不钉住同号——
-			// 「去压」是换形状重试，不是换号；池按自身策略选谁就选谁。真要做到
-			// 「同一个号去压」，得选号支持指定账号（pickForRequest 没这个参数），
-			// 故意不在这里另造一套。
-			if kind == "soft_rate" && gzipActive && !gzipRetried {
-				gzipRetried = true
-				lease.ReleaseSuccess(latency)
-				lastErr = cerr
-				if tr != nil {
-					tr.rotations++
-				}
-				log.Printf("INFO: [chat] uid=%s model=%s req=%s shape=%s biz=%d 429 且本轮压过 body，去掉 gzip 原地重发一次", a.UID, model, reqID, shape, upstream.CodeOf(cerr))
-				continue
-			}
-			// 首次 429 不罚号：上游的速率闸是秒级恢复的，罚号会把一次瞬时
-			// 过载放大成整池长时间冷却（见 chatRateRetryDelay 注释）。
-			// 连续第二次才按普通错误处理——那时换号 + 短冷却才是对的。
-			if kind == "soft_rate" && attempt == 0 {
-				lease.ReleaseSuccess(latency)
-				lastErr = cerr
-				if tr != nil {
-					tr.rotations++
-				}
-				log.Printf("INFO: [chat] uid=%s model=%s req=%s shape=%s biz=%d 429 瞬时过载，%s 后原地重试", a.UID, model, reqID, shape, upstream.CodeOf(cerr), chatRateRetryDelay)
-				select {
-				case <-time.After(chatRateRetryDelay):
-				case <-r.Context().Done():
-					writeOpenAIError(w, http.StatusRequestTimeout, "client_closed", "客户端已断开")
-					return
-				}
-				continue
-			}
+			// 429 的两种语义在这里分开（判定见 upstream.Classify）：
+			//   - soft_rate（200103）：入口限流器，与账号无关，pool 给秒级回避；
+			//   - account_locked（200109）：账号级风控封禁，pool 给小时级冷却
+			//     并触发告警。
+			// 两者都换号重试，且都**不做原地等待**——2026-12-10 实测：32 并发
+			// 零重试已产生 22 个 429，约 40s 后账号被判封禁数小时；原来的
+			// 「首次 429 原地等 2s 再打一次」会把 429 计数直接翻倍，正是把
+			// 「限流」升级成「封号」的推手。等待交给调用方，网关只负责如实回错。
 			lease.Release(&kind, msg, latency)
 			lastErr = cerr
 			// 明细只进服务端：日志 + 面板请求明细（tr.errMsg）+ 账号 last_error。
@@ -1284,20 +1249,10 @@ func classifyErr(err error, status int, body string) pool.ErrKind {
 // shouldRotate 判断某类错误是否值得换号。
 //
 // 不换：请求本身被拒（模型名/参数/内容审核）、网关超时（换号也一样超时）、
-// 客户端断开。换：额度/限流/登录态/5xx/排队/空流。
-// chatRateRetryDelay 是对话遇到 429 后原地重试前的等待。
-//
-// 429 是上游的瞬时速率闸，不是账号故障：2026-10-30 双出口实测（同一账号
-// 从 210.121.44.245 与 117.88.13.53 各发 6 个请求）全部 200，说明
-// 「429 之后要等几十分钟」其实是网关自己的指数退避造成的幻觉。
-// 罚号的代价远大于等待：一个客户端几秒内连撞几次，就能把全池按级别锁到
-// 32 分钟~1.1 小时，此后 75% 的请求变成 503「没有可用账号」。
-// 与生图（imageRateRetryDelay）同策：先原地等，别换号别罚号。
-const chatRateRetryDelay = 2 * time.Second
-
+// 客户端断开。换：额度/限流/封号/登录态/5xx/排队/空流。
 func shouldRotate(kind pool.ErrKind) bool {
 	switch kind {
-	case "plan_limit", "soft_rate", "session_dead", "server", "busy", "not_found":
+	case "plan_limit", "soft_rate", "account_locked", "session_dead", "server", "busy", "not_found":
 		return true
 	}
 	return false
@@ -1336,6 +1291,11 @@ func errorResponse(err error, kind pool.ErrKind, counts pool.Counts) (int, strin
 			return http.StatusTooManyRequests, "insufficient_quota", "上游账号额度不足，请稍后重试"
 		case upstream.ErrSoftRate:
 			return http.StatusTooManyRequests, "rate_limit_exceeded", "请求过于频繁，请稍后重试"
+		case upstream.ErrAccountLocked:
+			// 对外与 soft_rate 一字不差：调用方不需要区分「等十几秒」和
+			// 「等几小时」，它只需要知道这次可以重试。真正的区别落在 pool 的
+			// 冷却时长（4h 起）与封号告警里，上游原文只进日志与面板明细。
+			return http.StatusTooManyRequests, "rate_limit_exceeded", "请求过于频繁，请稍后重试"
 		case upstream.ErrSessionDead:
 			// 不能回 401：那是「你的 API key 错了」的语义，客户端会去换 key /
 			// 重新认证，而真正要动的是网关侧的账号池。503 才会让客户端按
@@ -1365,7 +1325,8 @@ func errorResponse(err error, kind pool.ErrKind, counts pool.Counts) (int, strin
 	switch kind {
 	case "plan_limit":
 		return http.StatusTooManyRequests, "insufficient_quota", "上游账号额度不足，请稍后重试"
-	case "soft_rate":
+	case "soft_rate", "account_locked":
+		// 两种 429 对外只有一种文案，见 upstream.ErrAccountLocked 的注释。
 		return http.StatusTooManyRequests, "rate_limit_exceeded", "请求过于频繁，请稍后重试"
 	case "session_dead":
 		return http.StatusServiceUnavailable, "account_session_expired", "上游账号登录态已失效，请重新登录"

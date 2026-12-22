@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/rsfree/xhx2api/internal/alert"
 	"github.com/rsfree/xhx2api/internal/auth"
 	"github.com/rsfree/xhx2api/internal/cosx"
 	"github.com/rsfree/xhx2api/internal/livecfg"
@@ -117,6 +118,8 @@ func main() {
 		DegradeCool:        cfg.degradeCooldown,
 		SoftRateBase:       cfg.softRateDur,
 		SoftRateMax:        cfg.softRateMaxDur,
+		LockCool:           cfg.accountLockDur,
+		LockCoolMax:        cfg.accountLockMax,
 		PlanCool:           cfg.planCreditDur,
 		IdleWeightPer:      time.Duration(float64(time.Hour) / cfg.Pool.IdleWeightPerHour),
 		IdleWeightMax:      cfg.Pool.IdleWeightMax,
@@ -126,6 +129,9 @@ func main() {
 		DueWeight3D:        cfg.Pool.DueWeight3D,
 		DueWeight7D:        cfg.Pool.DueWeight7D,
 		StateFile:          cfg.StateFile,
+		// 封号告警：webhook 未配置时 New 返回 nil，这里传进去的是 nil 函数，
+		// pool 判 nil 即跳过，不影响罚号路径。
+		OnAccountLocked: alertCallback(cfg),
 	})
 	// 先同步目录再恢复状态：恢复时按 uid 找账号，账号不在池里的状态会被丢弃。
 	if added, removed := p.SyncToDir(auths); added > 0 || removed > 0 {
@@ -220,6 +226,17 @@ func main() {
 
 	// 面板。
 	panelStarted := time.Now()
+	// 运行日志的落盘目标要在 panel.New 之前建好：面板持有同一个 Ring，
+	// 之后 log.SetOutput 也镜像到它，两条路（log.Printf / 业务事件）都进文件。
+	logRing := panel.NewRing(500)
+	if cfg.Logging.AppLogEnabled {
+		logDir := stateSibling(cfg.StateFile, "logs")
+		if err := logRing.AttachFile(logDir, cfg.Logging.AppLogRetentionDays, cfg.Logging.AppLogMaxMB); err != nil {
+			log.Printf("WARN: 运行日志落盘不可用（%v），仅保留内存缓冲", err)
+		} else {
+			defer logRing.Close()
+		}
+	}
 	pn := panel.New(panel.Config{
 		Pool: p, Upstream: up, Scheduler: sch,
 		AuthDir: cfg.AuthDir, APIKey: cfg.APIKey, Live: live, Version: version.String(),
@@ -241,7 +258,7 @@ func main() {
 			if err != nil {
 				return nil, err
 			}
-			applyHotConfig(next, live, p, up, rec, requestLog, sch)
+			applyHotConfig(next, live, p, up, rec, requestLog, sch, logRing)
 			return restart, nil
 		},
 		Usage: rec, RequestLog: requestLog,
@@ -256,7 +273,7 @@ func main() {
 		ClientDirs:   cfg.Import.ClientDirs,
 		ClientPath:   cfg.Panel.ClientPath,
 		DefaultModel: cfg.DefaultModel, Aliases: cfg.Aliases,
-		Logs:      panel.NewRing(500),
+		Logs:      logRing,
 		StartedAt: panelStarted,
 	})
 	log.SetOutput(io.MultiWriter(os.Stderr, pn.Logs()))
@@ -345,7 +362,7 @@ func main() {
 
 // applyHotConfig 把能热改的字段应用到运行中的对象。
 func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.Client,
-	rec *usage.Recorder, requestLog *reqlog.Recorder, sch *scheduler.Scheduler) {
+	rec *usage.Recorder, requestLog *reqlog.Recorder, sch *scheduler.Scheduler, logs *panel.Ring) {
 	text, _ := prompt.LoadText(c.Prompt.File)
 	live.Store(livecfg.Snapshot{
 		APIKey: c.APIKey, SoftCooldown: int64(c.softRateDur),
@@ -372,6 +389,8 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 		pc.DegradeCool = c.degradeCooldown
 		pc.SoftRateBase = c.softRateDur
 		pc.SoftRateMax = c.softRateMaxDur
+		pc.LockCool = c.accountLockDur
+		pc.LockCoolMax = c.accountLockMax
 		pc.PlanCool = c.planCreditDur
 		pc.IdleWeightPer = time.Duration(float64(time.Hour) / c.Pool.IdleWeightPerHour)
 		pc.IdleWeightMax = c.Pool.IdleWeightMax
@@ -380,6 +399,9 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 		pc.DueWeight1D = c.Pool.DueWeight1D
 		pc.DueWeight3D = c.Pool.DueWeight3D
 		pc.DueWeight7D = c.Pool.DueWeight7D
+		// webhook 地址可在面板改：重建告警器（去重窗口随之重置，配置变更不频繁，
+		// 这点代价换来「改完立即生效」是值得的）。
+		pc.OnAccountLocked = alertCallback(c)
 	})
 	up.SetIdentity(c.Upstream.UserAgent, c.Upstream.ClientVersion)
 	up.SetProxy(proxyConfigOf(c))
@@ -424,6 +446,9 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 			}
 		})
 	}
+	// 落盘的保留策略与请求归档一样属于「改了就该立即生效」的参数；
+	// 开关本身要重建 sink，留在 restartKeys 里。
+	logs.SetLogRetention(c.Logging.AppLogRetentionDays, c.Logging.AppLogMaxMB)
 	log.Printf("配置已热更新：密钥=%s 策略=%s 软冷却=%s", maskKey(c.APIKey), strategy, c.Cooldown.SoftRate)
 }
 
@@ -431,6 +456,23 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 //
 // 单独一个函数是为了让「启动装配」和「热更新」用同一份映射：两边各写一遍
 // 字段必然漂移，而漂移的表现是「改了配置重启才生效」——正是刚修过的坑。
+// alertCallback 按配置构造封号告警回调。
+//
+// webhook 未配置时返回 nil（而不是空实现）：pool 判 nil 即跳过，罚号路径
+// 不该因为「没配告警」多一次函数调用或一个分支判断。
+func alertCallback(c *Config) func(string, string, string) {
+	n := alert.New(alert.Config{
+		WebhookURL: c.Alert.WebhookURL,
+		Format:     c.Alert.Format,
+		Timeout:    time.Duration(c.Alert.TimeoutSeconds) * time.Second,
+		Repeat:     time.Duration(c.Alert.RepeatMinutes) * time.Minute,
+	})
+	if n == nil {
+		return nil
+	}
+	return n.AccountLocked
+}
+
 func proxyConfigOf(c *Config) upstream.ProxyConfig {
 	p := c.Upstream.Proxy
 	return upstream.ProxyConfig{

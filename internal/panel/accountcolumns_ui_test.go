@@ -114,7 +114,7 @@ func scanDataLabels(s string) []labelHit {
 	return out
 }
 
-func TestAccountTableHeadersNineAndOrdered(t *testing.T) {
+func TestAccountTableHeadersWithCheckboxAndOrdered(t *testing.T) {
 	html := readPanelAsset(t, "index.html")
 	want := []string{"账号", "参与调度", "状态", "权重", "速率(tok/s)", "积分余额", "本日调用", "Token 有效期", "操作"}
 
@@ -140,6 +140,18 @@ func TestAccountTableHeadersNineAndOrdered(t *testing.T) {
 	// 跳过 <thead> 开标签本身：它同样以 `<th` 开头。
 	if gt := strings.IndexByte(thead, '>'); gt >= 0 {
 		thead = thead[gt+1:]
+	}
+	// 首列是批量操作复选框：给「参与调度」之前的 9 个数据列留出勾选位。
+	chk := `<th class="chk-col"><input type="checkbox" id="accCheckAll"`
+	trimmed := strings.TrimSpace(thead)
+	if i := strings.Index(trimmed, "<th"); i >= 0 {
+		trimmed = trimmed[i:]
+	}
+	if !strings.HasPrefix(trimmed, chk) {
+		t.Fatalf("#accounts-table 首列表头应是批量复选框（含 #accCheckAll），实际：%s", trimmed)
+	}
+	if end := strings.Index(trimmed, "</th>"); end >= 0 {
+		thead = trimmed[end+len("</th>"):]
 	}
 
 	var got []string
@@ -213,19 +225,19 @@ func TestAccountRowLabelsMatchHeaders(t *testing.T) {
 	}
 }
 
-func TestEmptyStateColspanNine(t *testing.T) {
+func TestEmptyStateColspanMatchesColumns(t *testing.T) {
 	js := stripJSComments(readPanelAsset(t, "app.js"))
 	html := readPanelAsset(t, "index.html")
-	if n := strings.Count(js, `colspan="9"`); n < 2 {
-		t.Fatalf("账号表空态应有至少 2 处 colspan=\"9\"，实际 %d 处", n)
+	if n := strings.Count(js, `colspan="10"`); n < 2 {
+		t.Fatalf("账号表空态应有至少 2 处 colspan=\"10\"，实际 %d 处", n)
 	}
 	for _, marker := range []string{"账号池是空的", "没有匹配的账号"} {
 		row := jsRowContaining(js, marker)
 		if row == "" {
 			t.Fatalf("app.js 里找不到含 %q 的空态行", marker)
 		}
-		if !strings.Contains(row, `colspan="9"`) {
-			t.Fatalf("账号表空态 %q 应使用 colspan=\"9\"，实际行：%s", marker, row)
+		if !strings.Contains(row, `colspan="10"`) {
+			t.Fatalf("账号表空态 %q 应使用 colspan=\"10\"（复选框列 + 9 数据列），实际行：%s", marker, row)
 		}
 	}
 

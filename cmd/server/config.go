@@ -132,7 +132,26 @@ type Config struct {
 		SoftRate string `json:"soft_rate"`
 		// SoftRateMax 软冷却封顶。
 		SoftRateMax string `json:"soft_rate_max"`
+		// AccountLock 账号级风控封禁（200109）的冷却。
+		//
+		// 与 soft_rate 分开：上游对封禁的原话是「限制将在几小时后自动解除，
+		// 期间不支持提前恢复」，而 soft_rate 是秒级限流器。按后者处理会每
+		// 十几秒去撞一次已经关上的门。
+		AccountLock string `json:"account_lock"`
+		// AccountLockMax 重复封禁的冷却封顶（每次翻倍）。
+		AccountLockMax string `json:"account_lock_max"`
 	} `json:"cooldown"`
+
+	Alert struct {
+		// WebhookURL 账号被封禁时推送的地址（空 = 不告警）。
+		WebhookURL string `json:"webhook_url"`
+		// Format 取 wecom / feishu / json，空按 wecom。
+		Format string `json:"format"`
+		// TimeoutSeconds 单次投递上限。
+		TimeoutSeconds int `json:"timeout_seconds"`
+		// RepeatMinutes 同账号重复告警的抑制窗口。
+		RepeatMinutes int `json:"repeat_minutes"`
+	} `json:"alert"`
 
 	Pool struct {
 		Strategy string `json:"strategy"`
@@ -216,6 +235,11 @@ type Config struct {
 		RequestRetentionDays  int  `json:"request_retention_days"`
 		RequestArchiveMaxMB   int  `json:"request_archive_max_mb"`
 		RequestClientInfo     bool `json:"request_client_info"`
+		// AppLogEnabled 让面板「日志」页的内容同时落盘（data/logs/app-*.log）。
+		// 默认开：面板日志此前只有 500 行内存环，容器一重建就全丢。
+		AppLogEnabled       bool `json:"app_log_enabled"`
+		AppLogRetentionDays int  `json:"app_log_retention_days"`
+		AppLogMaxMB         int  `json:"app_log_max_mb"`
 	} `json:"logging"`
 
 	Server struct {
@@ -381,6 +405,8 @@ type Config struct {
 	queueWait       time.Duration
 	softRateDur     time.Duration
 	softRateMaxDur  time.Duration
+	accountLockDur  time.Duration
+	accountLockMax  time.Duration
 	planCreditDur   time.Duration
 	breakerCooldown time.Duration
 	breakerMax      time.Duration
@@ -443,8 +469,17 @@ func defaults() *Config {
 	// 写进来就等于把「未配置」与「改名为默认名」两种状态合并，回滚/改默认名
 	// 都失去可区分性。生效值由 requestOptionsOf 现算。
 	c.Cooldown.PlanCredit = "12h"
-	c.Cooldown.SoftRate = "60s"
-	c.Cooldown.SoftRateMax = "2h"
+	// 429 限流器是秒级恢复的（实测被拒后 1 秒即 200），冷却只需够让窗口滑过。
+	// 旧默认 60s 起、2h 封顶会把一次抖动锁成半天的容量黑洞。
+	c.Cooldown.SoftRate = "3s"
+	c.Cooldown.SoftRateMax = "15s"
+	// 封禁冷却按上游自己的说法定：几小时后自动解除。4h 是下限不是上限——
+	// 2026-12-10 实测封禁落地后 1.7 小时仍不可用，按秒级退避去撞只会加重画像。
+	c.Cooldown.AccountLock = "4h"
+	c.Cooldown.AccountLockMax = "12h"
+	c.Alert.Format = "wecom"
+	c.Alert.TimeoutSeconds = 10
+	c.Alert.RepeatMinutes = 30
 	c.Pool.Strategy = "round_robin"
 	// 上游单账号硬上限是 5 个在途（2026-11-01 三账号两模型实测：第 6 个起
 	// 0.1s 内直接 429，不排队）。网关这边对齐到上限，超发只会把号打进
@@ -488,6 +523,9 @@ func defaults() *Config {
 	c.Logging.RequestRetentionDays = 7
 	c.Logging.RequestArchiveMaxMB = 100
 	c.Logging.RequestClientInfo = true
+	c.Logging.AppLogEnabled = true
+	c.Logging.AppLogRetentionDays = 7
+	c.Logging.AppLogMaxMB = 50
 	c.Server.ReadTimeout = "300s"
 	c.Server.RefreshSkewSeconds = 21600
 	c.Panel.Title = "小浣熊网关"
@@ -788,6 +826,21 @@ func applyDefaults(c *Config) {
 	if c.Cooldown.SoftRateMax == "" {
 		c.Cooldown.SoftRateMax = d.Cooldown.SoftRateMax
 	}
+	if c.Cooldown.AccountLock == "" {
+		c.Cooldown.AccountLock = d.Cooldown.AccountLock
+	}
+	if c.Cooldown.AccountLockMax == "" {
+		c.Cooldown.AccountLockMax = d.Cooldown.AccountLockMax
+	}
+	if c.Alert.Format == "" {
+		c.Alert.Format = d.Alert.Format
+	}
+	if c.Alert.TimeoutSeconds <= 0 {
+		c.Alert.TimeoutSeconds = d.Alert.TimeoutSeconds
+	}
+	if c.Alert.RepeatMinutes <= 0 {
+		c.Alert.RepeatMinutes = d.Alert.RepeatMinutes
+	}
 	if c.Pool.Strategy == "" {
 		c.Pool.Strategy = d.Pool.Strategy
 	}
@@ -858,6 +911,12 @@ func applyDefaults(c *Config) {
 	}
 	if c.Logging.RequestArchiveMaxMB <= 0 {
 		c.Logging.RequestArchiveMaxMB = d.Logging.RequestArchiveMaxMB
+	}
+	if c.Logging.AppLogRetentionDays <= 0 {
+		c.Logging.AppLogRetentionDays = d.Logging.AppLogRetentionDays
+	}
+	if c.Logging.AppLogMaxMB <= 0 {
+		c.Logging.AppLogMaxMB = d.Logging.AppLogMaxMB
 	}
 	if c.Server.ReadTimeout == "" {
 		c.Server.ReadTimeout = d.Server.ReadTimeout
@@ -945,6 +1004,8 @@ func (c *Config) validate() error {
 		"cooldown.plan_credit":       c.Cooldown.PlanCredit,
 		"cooldown.soft_rate":         c.Cooldown.SoftRate,
 		"cooldown.soft_rate_max":     c.Cooldown.SoftRateMax,
+		"cooldown.account_lock":      c.Cooldown.AccountLock,
+		"cooldown.account_lock_max":  c.Cooldown.AccountLockMax,
 		"pool.breaker_cooldown":      c.Pool.BreakerCooldown,
 		"pool.breaker_cooldown_max":  c.Pool.BreakerCooldownMax,
 		"pool.degrade_cooldown":      c.Pool.DegradeCooldown,
@@ -1098,6 +1159,8 @@ func (c *Config) computeDerived() {
 	c.queueWait = parse(c.Pool.QueueWait)
 	c.softRateDur = parse(c.Cooldown.SoftRate)
 	c.softRateMaxDur = parse(c.Cooldown.SoftRateMax)
+	c.accountLockDur = parse(c.Cooldown.AccountLock)
+	c.accountLockMax = parse(c.Cooldown.AccountLockMax)
 	c.planCreditDur = parse(c.Cooldown.PlanCredit)
 	c.breakerCooldown = parse(c.Pool.BreakerCooldown)
 	c.breakerMax = parse(c.Pool.BreakerCooldownMax)
@@ -1265,6 +1328,9 @@ func changedRestartFields(oldCfg, newCfg *Config) []string {
 		{"logging.request_archive_enabled", boolStr(oldCfg.Logging.RequestArchiveEnabled), boolStr(newCfg.Logging.RequestArchiveEnabled)},
 		{"logging.request_retention_days", itoa(oldCfg.Logging.RequestRetentionDays), itoa(newCfg.Logging.RequestRetentionDays)},
 		{"logging.request_archive_max_mb", itoa(oldCfg.Logging.RequestArchiveMaxMB), itoa(newCfg.Logging.RequestArchiveMaxMB)},
+		// 落盘开关在启动时决定 sink 是否建立，改它要重启；保留天数与上限走
+		// Ring.SetLogRetention 热更新，不进这张表。
+		{"logging.app_log_enabled", boolStr(oldCfg.Logging.AppLogEnabled), boolStr(newCfg.Logging.AppLogEnabled)},
 		{"server.read_timeout", oldCfg.Server.ReadTimeout, newCfg.Server.ReadTimeout},
 		{"login.app_name", oldCfg.Login.AppName, newCfg.Login.AppName},
 		{"models.include_upstream_hidden", optionalBool(oldCfg.Models.IncludeUpstreamHidden), optionalBool(newCfg.Models.IncludeUpstreamHidden)},

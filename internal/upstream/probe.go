@@ -94,7 +94,7 @@ func probeState(err error) string {
 		switch ue.Kind {
 		case ErrSessionDead:
 			return ProbeDead
-		case ErrSoftRate, ErrPlanLimit:
+		case ErrSoftRate, ErrPlanLimit, ErrAccountLocked:
 			// 429 / 200109 / 额度不足：凭证是好的，账号暂时不能用。
 			return ProbeLimited
 		case ErrClient:
