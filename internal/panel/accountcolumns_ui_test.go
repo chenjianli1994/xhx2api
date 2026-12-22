@@ -219,9 +219,6 @@ func TestEmptyStateColspanNine(t *testing.T) {
 	if n := strings.Count(js, `colspan="9"`); n < 2 {
 		t.Fatalf("账号表空态应有至少 2 处 colspan=\"9\"，实际 %d 处", n)
 	}
-	if n := strings.Count(js, `colspan="11"`); n != 0 {
-		t.Fatalf("app.js 不应再有 colspan=\"11\"，实际 %d 处", n)
-	}
 	for _, marker := range []string{"账号池是空的", "没有匹配的账号"} {
 		row := jsRowContaining(js, marker)
 		if row == "" {
@@ -230,6 +227,20 @@ func TestEmptyStateColspanNine(t *testing.T) {
 		if !strings.Contains(row, `colspan="9"`) {
 			t.Fatalf("账号表空态 %q 应使用 colspan=\"9\"，实际行：%s", marker, row)
 		}
+	}
+
+	// 请求明细新增「积分」列后是 11 列，空态必须跨满 11 列；表头列数一起钉住，
+	// 否则新增/删列时又会像 2026-12-15 那样出现「多/少一列」的错位。
+	requestCols := countTableHeadColumns(t, html, "requests-table")
+	if requestCols != 11 {
+		t.Fatalf("请求明细表应有 11 列，实际 %d 列", requestCols)
+	}
+	reqRow := jsRowContaining(js, "还没有请求记录")
+	if reqRow == "" {
+		t.Fatal("app.js 里找不到请求明细表的空态行")
+	}
+	if got := rowColSpan(t, reqRow); got != requestCols {
+		t.Fatalf("请求明细表空态跨列合计应为 %d，实际 %d：%s", requestCols, got, reqRow)
 	}
 
 	pointsCols := countTableHeadColumns(t, html, "points-table")
@@ -297,6 +308,33 @@ func TestSchedCellMovedOutOfActions(t *testing.T) {
 	row := stripJSComments(jsFuncBody(t, js, "accRowHtml"))
 	if strings.Contains(row, "toggle-sched") {
 		t.Fatal("accRowHtml 的操作列 actions 仍包含 toggle-sched；调度开关应只在「参与调度」列")
+	}
+}
+
+func TestWeightAdjustMovedIntoActions(t *testing.T) {
+	js := readPanelAsset(t, "app.js")
+	row := stripJSComments(jsFuncBody(t, js, "accRowHtml"))
+
+	start := strings.Index(row, "const weightCell")
+	if start < 0 {
+		t.Fatal("accRowHtml 里找不到 weightCell")
+	}
+	end := strings.Index(row[start:], ";")
+	if end < 0 {
+		t.Fatal("weightCell 声明没有结束分号")
+	}
+	cell := row[start : start+end]
+	if strings.Contains(cell, "iconBtn") {
+		t.Fatal("权重列不应再放手动调整权重按钮")
+	}
+	if strings.Contains(cell, "×") || strings.Contains(cell, "weight_manual") {
+		t.Fatal("权重列只显示最终权重，不应再显示 ×手写权重")
+	}
+	if n := strings.Count(row, `iconBtn("weight"`); n != 1 {
+		t.Fatalf("accRowHtml 应把权重按钮恰好放进操作列一次，实际出现 %d 次", n)
+	}
+	if !strings.Contains(row, `actions.push(iconBtn("weight"`) {
+		t.Fatal("手动调整权重按钮不在操作列 actions 里")
 	}
 }
 
@@ -635,4 +673,24 @@ func rowColSpan(t *testing.T, row string) int {
 		total += span
 	}
 	return total
+}
+
+// TestLastErrorOnlyShownWhileFresh 守空闲账号 last_error 自愈：
+// 无冷却的 499 只显示 10 分钟，签名带新鲜度桶，到期自动重绘隐藏。
+func TestLastErrorOnlyShownWhileFresh(t *testing.T) {
+	js := readPanelAsset(t, "app.js")
+	for _, want := range []string{
+		"const LAST_ERROR_TTL_SEC = 600;",
+		"function showLastError(a, nowSec)",
+		"now - a.last_error_at < LAST_ERROR_TTL_SEC",
+		"const errFresh = showLastError(a, Date.now() / 1000) ? 1 : 0;",
+		"${showLastError(a, nowSec) ?",
+	} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("app.js 缺少 last_error 自愈逻辑片段：%s", want)
+		}
+	}
+	if strings.Contains(js, `a.last_error && !(a.cooldown_until > now)`) {
+		t.Fatal("app.js 仍保留旧的「无冷却即永久显示 last_error」判断")
+	}
 }

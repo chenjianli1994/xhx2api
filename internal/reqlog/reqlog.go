@@ -40,6 +40,13 @@ type Event struct {
 	Prompt     int64     `json:"prompt_tokens,omitempty"`
 	Completion int64     `json:"completion_tokens,omitempty"`
 	Total      int64     `json:"total_tokens,omitempty"`
+	// Credits 是本次请求的**估算**积分（token × 模型倍率，有每请求下限），
+	// 不是上游真实扣费。上游只在账号账单里给结果，不给逐请求扣分；面板请求
+	// 明细用它做参考，对账仍以账号级「今日消耗积分」与上游流水为准。
+	Credits float64 `json:"credits,omitempty"`
+	// CreditsVersion 是估算口径版本：0/缺省 = 旧口径（按 total_tokens 直乘，含缓存
+	// 命中，已作废）；2 = 按未命中缓存的输入 + 输出估算。前端据此不展示旧值。
+	CreditsVersion int `json:"credits_estimate_version,omitempty"`
 	// UsageMissing 表示上游没回 usage：token 全 0 **不等于**零消耗。
 	// 面板要显示「?」而不是 0，否则这些记录会把 tokens 总量与均值一起拉低，
 	// 看起来像「用了很多次但几乎没花 token」。

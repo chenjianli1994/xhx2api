@@ -75,7 +75,7 @@
 
       <!-- ══ 账号 ══ -->
       <section class="pane active" id="pane-accounts">
-        <div class="cards six" id="cards"></div>
+        <div class="cards seven" id="cards"></div>
 
         <!-- 异常汇总条：全池健康时整条 hidden、不占位。计数口径与账号表的状态筛选一致，
              否则「条上数了 3 个冷却、点进去只有 2 行」会被当成 bug。 -->
@@ -187,7 +187,7 @@
             <table class="grid" id="requests-table">
               <thead>
                 <tr><th>时间</th><th>协议</th><th>模型</th><th>账号</th><th>状态</th>
-                    <th>耗时</th><th>首字节</th><th>tokens</th><th>溯源</th><th>备注</th></tr>
+                    <th>耗时</th><th>首字节</th><th>tokens</th><th>积分</th><th>溯源</th><th>备注</th></tr>
               </thead>
               <tbody></tbody>
             </table>
@@ -411,7 +411,7 @@
         <p class="hint">密码登录签发的 IAM 票当前没有独立 <code>refresh_token</code>（浏览器授权换回的同串也不能续期），约 30 天到期后点该账号的「续期凭证」，会用保存的账号密码重新登录一次续 30 天，无需手工重登。</p>
         <div class="field-row">
           <input type="text" id="pwd-phone" placeholder="手机号（默认 +86）" inputmode="tel" autocomplete="username">
-          <input type="password" id="pwd-password" placeholder="密码" autocomplete="current-password">
+          <input type="text" id="pwd-password" placeholder="密码（明文显示）" autocomplete="off" spellcheck="false">
           <button class="btn primary" id="btn-pwd-login">登录</button>
         </div>
         <p class="hint" id="pwd-status"></p>

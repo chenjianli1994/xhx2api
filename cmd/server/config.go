@@ -150,7 +150,8 @@ type Config struct {
 		DegradeThreshold   int     `json:"degrade_threshold"`
 		DegradeCooldown    string  `json:"degrade_cooldown"`
 		IdleWeightPerHour  float64 `json:"idle_weight_per_hour"`
-		IdleWeightMax      float64 `json:"idle_weight_max"`
+		// IdleWeightMax=0 关闭闲置补偿（先只看积分到期）；负值非法。
+		IdleWeightMax float64 `json:"idle_weight_max"`
 		// DueWeight6H/1D/3D/7D 是「到期积分紧迫度」四档的固定加成，移植自
 		// workbuddy2api 的 pool.due_weight_*（见 internal/pool 的 weightOf）。
 		// 命中最紧迫的一档加固定分，四档互斥不叠加；**0 = 关闭该档**（有效配置，
@@ -180,10 +181,10 @@ type Config struct {
 		// 驱动官方客户端点它自己的「领取积分」（会重启客户端，约 30 秒/号）。
 		// 票据只能由客户端渲染进程内的 SDK 签发，服务端复刻不了。
 		CheckinViaClient bool `json:"checkin_via_client"`
-	// CheckinGapMinSeconds / CheckinGapMaxSeconds 是「两个账号的客户端操作之间的间隔」。
-	// 0 表示不停；上限小于下限时以下限为准（由 scheduler.normalize 兜底）。
-	CheckinGapMinSeconds int `json:"checkin_gap_min_seconds"`
-	CheckinGapMaxSeconds int `json:"checkin_gap_max_seconds"`
+		// CheckinGapMinSeconds / CheckinGapMaxSeconds 是「两个账号的客户端操作之间的间隔」。
+		// 0 表示不停；上限小于下限时以下限为准（由 scheduler.normalize 兜底）。
+		CheckinGapMinSeconds int `json:"checkin_gap_min_seconds"`
+		CheckinGapMaxSeconds int `json:"checkin_gap_max_seconds"`
 	} `json:"schedule"`
 
 	SessionSticky struct {
@@ -814,9 +815,8 @@ func applyDefaults(c *Config) {
 	if c.Pool.IdleWeightPerHour <= 0 {
 		c.Pool.IdleWeightPerHour = d.Pool.IdleWeightPerHour
 	}
-	if c.Pool.IdleWeightMax <= 0 {
-		c.Pool.IdleWeightMax = d.Pool.IdleWeightMax
-	}
+	// IdleWeightMax 用 defaults() 预填 5，未出现的键保持 5；显式 0 在这里不救回：
+	// 0 表示关闭闲置补偿（只看积分到期），负值留给 validate 报错。
 	if len(c.Schedule.CheckinHours) == 0 {
 		c.Schedule.CheckinHours = d.Schedule.CheckinHours
 	}
@@ -933,6 +933,9 @@ func (c *Config) validate() error {
 		if v < 0 {
 			return fmt.Errorf("%s 不能为负（0 = 关闭该档）", name)
 		}
+	}
+	if c.Pool.IdleWeightMax < 0 {
+		return fmt.Errorf("pool.idle_weight_max 不能为负（0 = 关闭闲置补偿）")
 	}
 
 	if !strings.Contains(c.Listen, ":") {

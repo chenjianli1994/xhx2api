@@ -48,10 +48,10 @@ func TestWeightBaseIdleAndManual(t *testing.T) {
 // 出厂 12/8/5/3；基准 6（1 + 满闲置 5），所以期望值 18/14/11/9。
 func TestDueWeightTiers(t *testing.T) {
 	cases := []struct {
-		name  string
-		left  time.Duration
-		want  float64
-		tier  int
+		name string
+		left time.Duration
+		want float64
+		tier int
 	}{
 		{"6 小时内", 3 * time.Hour, 18, 6},
 		{"1 天内", 20 * time.Hour, 14, 24},
@@ -106,6 +106,46 @@ func TestDueWeightExpiredIgnored(t *testing.T) {
 	}
 	if e.CreditDueTier != 0 {
 		t.Fatalf("过期档位应为 0，得到 %d", e.CreditDueTier)
+	}
+}
+
+// 关闭闲置补偿后，权重只看到期积分档位；从未使用与长期闲置的同档账号等权。
+func TestIdleWeightDisabledOnlyDue(t *testing.T) {
+	p := newTestPool(t, "fresh", "idle")
+	p.Configure(func(pc *Config) {
+		pc.IdleWeightDisabled = true
+		pc.IdleWeightMax = 0
+		pc.DueWeight6H = DefaultDueWeight6H
+		pc.DueWeight1D = DefaultDueWeight1D
+		pc.DueWeight3D = DefaultDueWeight3D
+		pc.DueWeight7D = DefaultDueWeight7D
+	})
+	now := time.Now()
+	p.mu.Lock()
+	p.states["idle"].LastUsed = now.Add(-72 * time.Hour).Unix()
+	p.mu.Unlock()
+
+	cases := []struct {
+		name string
+		left time.Duration
+		want float64
+	}{
+		{"6 小时内", 3 * time.Hour, 13},
+		{"24 小时内", 20 * time.Hour, 9},
+		{"3 天内", 50 * time.Hour, 6},
+		{"7 天内", 100 * time.Hour, 4},
+		{"7 天外", 200 * time.Hour, 1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			setCreditExpire(t, p, "fresh", now.Add(c.left))
+			setCreditExpire(t, p, "idle", now.Add(c.left))
+			for _, uid := range []string{"fresh", "idle"} {
+				if e := weightOfUID(t, p, uid); math.Abs(e.Weight-c.want) > 1e-9 {
+					t.Fatalf("%s left=%v weight=%v want %v（关闭闲置后只看到期档）", uid, c.left, e.Weight, c.want)
+				}
+			}
+		})
 	}
 }
 

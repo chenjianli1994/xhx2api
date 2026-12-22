@@ -496,3 +496,32 @@ func TestSoftRateCooldownNeverExceedsMax(t *testing.T) {
 		t.Fatalf("连续 429 时退避等级应当累加，got %d", st.SoftRateLevel)
 	}
 }
+
+// TestLastErrorAtStampedAndCleared 守空闲账号上 499 告警的过期依据：
+// 客户端中止（client/none）不进统计也不冷却，但必须盖上发生时刻，成功请求后清空。
+func TestLastErrorAtStampedAndCleared(t *testing.T) {
+	p := newTestPool(t, "a")
+	lease, err := p.Pick(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := "client"
+	lease.Release(&kind, "upstream client (http 499): client has aborted request", 0)
+	st, _ := p.Get("a")
+	if st.LastError == "" || st.LastErrorAt == 0 {
+		t.Fatalf("client 错误应记录 last_error 与 last_error_at: %+v", st)
+	}
+	entry := p.List()[0]
+	if entry.LastErrorAt != st.LastErrorAt {
+		t.Fatalf("List 未透传 LastErrorAt: entry=%d state=%d", entry.LastErrorAt, st.LastErrorAt)
+	}
+	lease, err = p.Pick(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.ReleaseSuccess(0)
+	st, _ = p.Get("a")
+	if st.LastError != "" || st.LastErrorAt != 0 {
+		t.Fatalf("成功后应清空 last_error 与 last_error_at: %+v", st)
+	}
+}

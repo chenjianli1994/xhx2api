@@ -273,7 +273,7 @@ wire_api = "responses"
 | `upstream.*` | 见上表 | 四个基址 + 三档超时 + 客户端版本 |
 | `cooldown.plan_credit` | `12h` | 额度不足冷却（`0` = 到次日 04:00） |
 | `cooldown.soft_rate` / `soft_rate_max` | `60s` / `2h` | 限流软冷却基数与封顶 |
-| `pool.strategy` | `round_robin` | `round_robin` / `priority` / `weighted_random` / `smooth_weighted`（平滑加权轮询，小池子里同一号不连击）/ `least_inflight` |
+| `pool.strategy` | `round_robin` | `round_robin` / `priority` / `weighted_random` / `smooth_weighted`（平滑加权轮询，小池子里同一号不连击）/ `weight_priority`（按权重降序先用满，同权轮转；当前线上配置）/ `least_inflight` |
 | `pool.max_in_flight` | `5` | 单号在途软上限。上游硬上限就是 5（2026-11-01 实测：第 6 个起 0.1s 内 429，按账号算且跨模型共享）；超发不会多挤一个，只会把号打进上游的频率惩罚 |
 | `pool.queue_wait` | `2s` | 全部账号在途满时的最长等待；超时软回退（多排一个）。`0` = 不等待 |
 | `pool.breaker_*` / `degrade_*` | `3 次 / 10m` | 熔断与降权阈值 |
@@ -397,7 +397,7 @@ wire_api = "responses"
 推出两条：
 
 1. **每请求最低 1 分**（2026-12-08 复测账单 99 条消费行：96 条 1 分、2 条 2 分、1 条 8 分，无 0 分；上表 10 月底那次测到的「最低 2 分」上游已经下调）；
-2. **x1 约 0.5 分/千 token**，按倍率线性缩放（x0.2 → 约 0.1）。
+2. **x1 约 0.25 分/千 token**，按倍率线性缩放（x0.2 → 约 0.05）；缓存命中的输入 token 不计费。
 
 所以「一次几毛钱」这种直觉在这里不成立：**短请求的固定成本占大头**，批量合并
 一次长对话比拆成十次短问答便宜得多。模型页每张卡片上的「≈ 分/千token」就是

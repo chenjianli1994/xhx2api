@@ -61,9 +61,12 @@ type State struct {
 	CreditExpire       int64 `json:"credit_expire,omitempty"`
 	CreditExpirePoints int64 `json:"credit_expire_points,omitempty"`
 
-	LastError   string `json:"last_error,omitempty"`
-	LastUsed    int64  `json:"last_used,omitempty"`
-	LastSuccess int64  `json:"last_success,omitempty"`
+	LastError string `json:"last_error,omitempty"`
+	// LastErrorAt 是该错误发生的 unix 秒。面板只把最近 10 分钟内的错误当成
+	// 「当前告警」显示；没有它，空闲账号上最后一次 499 会永远挂在状态列。
+	LastErrorAt int64 `json:"last_error_at,omitempty"`
+	LastUsed    int64 `json:"last_used,omitempty"`
+	LastSuccess int64 `json:"last_success,omitempty"`
 
 	Total        int64 `json:"total,omitempty"`
 	Success      int64 `json:"success,omitempty"`
@@ -117,6 +120,11 @@ func (p *Pool) Restore(path string) (int, error) {
 		}
 		if st.DegradeUntil <= now {
 			st.DegradeUntil = 0
+		}
+		// 旧 state.json 没有 last_error_at：用 last_used 补时间，让升级前遗留的
+		// 过期错误按同一规则自然隐藏，而不是一重启又永久挂在面板上。
+		if st.LastError != "" && st.LastErrorAt == 0 {
+			st.LastErrorAt = st.LastUsed
 		}
 		st.InFlight = 0
 		// 累加器是进程内相位，state.json 里即使被人手工塞了这个键也不能采信：

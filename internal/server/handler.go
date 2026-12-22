@@ -286,6 +286,10 @@ type requestTrace struct {
 	prompt     int64
 	completion int64
 	total      int64
+	// credits 是按 token × 模型倍率算出的**估算**积分；上游不给逐请求扣分，
+	// 只给账号级账单。请求明细展示用，不参与选号与限流。
+	credits    float64
+	creditsVer int
 	clientIP   string
 	userAgent  string
 	// bodyFP 是最终外发 body 的指纹（前 8 字节 sha256 的 hex）。
@@ -311,8 +315,10 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		Status: status, ErrorKind: t.errKind, Error: t.errMsg,
 		DurationMS: time.Since(t.start).Milliseconds(), TTFBMS: t.ttfbMS,
 		Prompt: t.prompt, Completion: t.completion, Total: t.total,
-		UsageMissing: t.usageMissing(),
-		Stream:       t.stream, Attempts: t.attempts, Rotations: t.rotations,
+		Credits:        t.credits,
+		CreditsVersion: t.creditsVer,
+		UsageMissing:   t.usageMissing(),
+		Stream:         t.stream, Attempts: t.attempts, Rotations: t.rotations,
 		ClientIP: t.clientIP, UserAgent: t.userAgent, C2PASigner: t.c2pa,
 	}
 }
@@ -1018,7 +1024,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					tr.errKind, tr.errMsg = "", ""
 				}
 				log.Printf("INFO: [chat] uid=%s model=%s req=%s shape=%s 思考耗尽额度且加额重试仍空，promote 兜底回正文", a.UID, model, reqID, shape)
-				h.recordUsage(tr, model, false, promptTokens, completionTokens, total, time.Since(started))
+				h.recordUsage(tr, model, false, promptTokens, completionTokens, total, cachedTokens(obj["usage"]), time.Since(started))
 				writeJSON(w, http.StatusOK, obj)
 				return
 			}
@@ -1028,7 +1034,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				tr.prompt, tr.completion, tr.total = promptTokens, completionTokens, total
 				tr.errKind, tr.errMsg = "reasoning_exhausted", "思考耗尽输出额度"
 			}
-			h.recordUsage(tr, model, false, promptTokens, completionTokens, total, time.Since(started))
+			h.recordUsage(tr, model, false, promptTokens, completionTokens, total, cachedTokens(obj["usage"]), time.Since(started))
 			writeOpenAIError(w, http.StatusBadGateway, "reasoning_exhausted",
 				"模型把输出额度全用于思考、正文为空。"+
 					"提高 max_tokens 后重试，或换一个非思考型模型（raccoon-* 系列）")
@@ -1039,7 +1045,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if tr != nil {
 			tr.prompt, tr.completion, tr.total = promptTokens, completionTokens, total
 		}
-		h.recordUsage(tr, model, false, promptTokens, completionTokens, total, time.Since(started))
+		h.recordUsage(tr, model, false, promptTokens, completionTokens, total, cachedTokens(obj["usage"]), time.Since(started))
 		writeJSON(w, http.StatusOK, obj)
 		return
 	}
@@ -1117,13 +1123,13 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, stream io.
 	}
 	// Duration 记「从发起上游请求到流结束」的总耗时：TTFB 只是其中首帧之前那段，
 	// 速率要用 Duration−TTFB（真正的吐字时间）来算，两者口径必须同一个起点。
-	h.recordUsage(tr, upstreamModel, true, promptTokens, completionTokens, total,
+	h.recordUsage(tr, upstreamModel, true, promptTokens, completionTokens, total, cachedTokens(usageMap),
 		upstreamLatency+time.Since(started))
 }
 
 // recordUsage 写用量（nil 安全）。
 func (h *Handler) recordUsage(tr *requestTrace, model string, stream bool,
-	promptTokens, completionTokens, total int64, dur time.Duration) {
+	promptTokens, completionTokens, total, cached int64, dur time.Duration) {
 	if h.cfg.Usage == nil {
 		return
 	}
@@ -1147,7 +1153,20 @@ func (h *Handler) recordUsage(tr *requestTrace, model string, stream bool,
 			mult = usage.MultiplierOf(info.Credits)
 		}
 		ev.Multiplier = mult
-		ev.Credits = usage.EstimateCredits(mult, total)
+		// 上游按「未命中缓存的输入 + 输出」计费，prompt_tokens 里的缓存命中部分
+		// （prompt_tokens_details.cached_tokens，常见于长对话/工具循环）不计费。
+		// 拿 total 直算会把几十万缓存 token 也乘上单价，实测比账单高一个数量级。
+		billable := promptTokens - cached + completionTokens
+		if billable <= 0 {
+			billable = total
+		}
+		ev.Credits = usage.EstimateCredits(mult, billable)
+		// 回写请求日志：请求明细里的积分就是这个估算值，与 usage 账本同源，
+		// 避免两处各自再算一遍而出现不同结果。
+		if tr != nil {
+			tr.credits = ev.Credits
+			tr.creditsVer = 2
+		}
 	}
 	h.cfg.Usage.Record(ev)
 }
@@ -1173,6 +1192,28 @@ func tokenCounts(v any) (prompt, completion, total int64) {
 		total = prompt + completion
 	}
 	return
+}
+
+// cachedTokens 取「命中提示词缓存、不计费」的输入 token。
+//
+// 上游两套命名都兼容：chat 用 prompt_tokens_details.cached_tokens，
+// Responses 用 input_tokens_details.cached_tokens。取不到就按 0（全量计费），
+// 宁可多估也不能少估到 0 分。
+func cachedTokens(v any) int64 {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return 0
+	}
+	for _, k := range []string{"prompt_tokens_details", "input_tokens_details"} {
+		if d, ok := m[k].(map[string]any); ok {
+			for _, ck := range []string{"cached_tokens", "cache_read_tokens"} {
+				if n, ok := asInt64Any(d[ck]); ok && n > 0 {
+					return n
+				}
+			}
+		}
+	}
+	return 0
 }
 
 func asInt64Any(v any) (int64, bool) {

@@ -957,3 +957,26 @@ func TestDueWeightConfig(t *testing.T) {
 		t.Fatal("负的 due_weight_6h 应当报错")
 	}
 }
+
+// 闲置补偿开关：缺键默认 5；显式 0 保留（关闭闲置补偿，只看积分到期）；负值报错。
+func TestIdleWeightConfig(t *testing.T) {
+	cfg, err := ParseConfig([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Pool.IdleWeightMax != 5 {
+		t.Fatalf("缺省 idle_weight_max=%v want 5", cfg.Pool.IdleWeightMax)
+	}
+
+	cfg, err = ParseConfig([]byte(`{"pool":{"idle_weight_max":0}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Pool.IdleWeightMax != 0 {
+		t.Fatalf("显式 0 应当保留（关闭闲置补偿），得到 %v", cfg.Pool.IdleWeightMax)
+	}
+
+	if _, err := ParseConfig([]byte(`{"pool":{"idle_weight_max":-1}}`)); err == nil {
+		t.Fatal("负的 idle_weight_max 应当报错")
+	}
+}

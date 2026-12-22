@@ -308,12 +308,14 @@ var _ fs.FS = panelFS
 func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 	entries := p.cfg.Pool.List()
 	counts := p.cfg.Pool.Counts()
+	accountViews := p.accountViews(entries)
 	payload := map[string]any{
 		"version":        p.cfg.Version,
 		"started_at":     p.cfg.StartedAt.Format(time.RFC3339),
 		"uptime_s":       int(time.Since(p.cfg.StartedAt).Seconds()),
 		"counts":         counts,
-		"accounts":       p.accountViews(entries),
+		"accounts":       accountViews,
+		"credit_summary": summarizeCreditSpend(accountViews),
 		"account_order":  p.order.List(),
 		"default_model":  p.cfg.DefaultModel,
 		"login_sessions": p.logins.sessionsCount(),
@@ -334,6 +336,16 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.RequestLog != nil {
 		payload["requests"] = requestsSummary(p.cfg.RequestLog.Metrics())
 	}
+	// 顶部「本次进程请求」与账号表「今日调用」是两个口径：前者来自 reqlog，
+	// 从进程启动累计；后者来自 usage 的按天表，从自然日零点累计。把今日数一并
+	// 下发，面板才能在卡片脚注里写明差值来源，避免用户把两者当成同一个数。
+	var todayRequests int64
+	if p.cfg.Usage != nil {
+		for _, d := range p.cfg.Usage.Today() {
+			todayRequests += d.Requests
+		}
+	}
+	payload["today_requests"] = todayRequests
 	writeJSON(w, http.StatusOK, payload)
 }
 

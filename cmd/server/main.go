@@ -108,23 +108,24 @@ func main() {
 	// 没有对应常量，裸转换会得到一个池不认识的策略、静默走默认分支。统一走
 	// 装配期归一助手，顺带把归一后的规范值写回 cfg，使 /status 与池口径一致。
 	p := pool.New(pool.Config{
-		Strategy:      normalizeConfiguredStrategy(cfg),
-		MaxInFlight:   cfg.Pool.MaxInFlight,
-		BreakerThresh: cfg.Pool.BreakerThreshold,
-		BreakerCool:   cfg.breakerCooldown,
-		BreakerMax:    cfg.breakerMax,
-		DegradeThresh: cfg.Pool.DegradeThreshold,
-		DegradeCool:   cfg.degradeCooldown,
-		SoftRateBase:  cfg.softRateDur,
-		SoftRateMax:   cfg.softRateMaxDur,
-		PlanCool:      cfg.planCreditDur,
-		IdleWeightPer: time.Duration(float64(time.Hour) / cfg.Pool.IdleWeightPerHour),
-		IdleWeightMax: cfg.Pool.IdleWeightMax,
-		DueWeight6H:   cfg.Pool.DueWeight6H,
-		DueWeight1D:   cfg.Pool.DueWeight1D,
-		DueWeight3D:   cfg.Pool.DueWeight3D,
-		DueWeight7D:   cfg.Pool.DueWeight7D,
-		StateFile:     cfg.StateFile,
+		Strategy:           normalizeConfiguredStrategy(cfg),
+		MaxInFlight:        cfg.Pool.MaxInFlight,
+		BreakerThresh:      cfg.Pool.BreakerThreshold,
+		BreakerCool:        cfg.breakerCooldown,
+		BreakerMax:         cfg.breakerMax,
+		DegradeThresh:      cfg.Pool.DegradeThreshold,
+		DegradeCool:        cfg.degradeCooldown,
+		SoftRateBase:       cfg.softRateDur,
+		SoftRateMax:        cfg.softRateMaxDur,
+		PlanCool:           cfg.planCreditDur,
+		IdleWeightPer:      time.Duration(float64(time.Hour) / cfg.Pool.IdleWeightPerHour),
+		IdleWeightMax:      cfg.Pool.IdleWeightMax,
+		IdleWeightDisabled: cfg.Pool.IdleWeightMax == 0,
+		DueWeight6H:        cfg.Pool.DueWeight6H,
+		DueWeight1D:        cfg.Pool.DueWeight1D,
+		DueWeight3D:        cfg.Pool.DueWeight3D,
+		DueWeight7D:        cfg.Pool.DueWeight7D,
+		StateFile:          cfg.StateFile,
 	})
 	// 先同步目录再恢复状态：恢复时按 uid 找账号，账号不在池里的状态会被丢弃。
 	if added, removed := p.SyncToDir(auths); added > 0 || removed > 0 {
@@ -222,7 +223,7 @@ func main() {
 	pn := panel.New(panel.Config{
 		Pool: p, Upstream: up, Scheduler: sch,
 		AuthDir: cfg.AuthDir, APIKey: cfg.APIKey, Live: live, Version: version.String(),
-		DataDir: dataDir,
+		DataDir:    dataDir,
 		ConfigPath: *cfgPath,
 		LoadConfig: func() (any, error) {
 			cur, err := Load(*cfgPath)
@@ -288,7 +289,7 @@ func main() {
 		Usage: rec, RequestLog: requestLog, Panel: pn,
 		DefaultModel: cfg.DefaultModel, Aliases: cfg.Aliases,
 		PromptMode: prompt.Normalize(cfg.Prompt.Mode), PromptText: promptText,
-		PromptSanitize: cfg.PromptSanitizeOptions(),
+		PromptSanitize:        cfg.PromptSanitizeOptions(),
 		Version:               version.String(),
 		MinOutputTokens:       cfg.Server.MinOutputTokens,
 		ExcludeUpstreamHidden: cfg.Models.IncludeUpstreamHidden != nil && !*cfg.Models.IncludeUpstreamHidden,
@@ -355,7 +356,7 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 		PromptSanitize:         c.Prompt.Sanitize.IsEnabled(),
 		PromptSanitizeExtra:    c.PromptSanitizeOptions().ExtraFeatures,
 		PromptSanitizeRewrites: c.PromptSanitizeOptions().ExtraRewrites,
-		Aliases: c.Aliases, DefaultModel: c.DefaultModel,
+		Aliases:                c.Aliases, DefaultModel: c.DefaultModel,
 		ImageAliases: c.Images.Aliases,
 	})
 	// 热更新也走同一套归一：这里以前自写 ParseStrategy + 回落，等于把「哪种值
@@ -374,6 +375,7 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 		pc.PlanCool = c.planCreditDur
 		pc.IdleWeightPer = time.Duration(float64(time.Hour) / c.Pool.IdleWeightPerHour)
 		pc.IdleWeightMax = c.Pool.IdleWeightMax
+		pc.IdleWeightDisabled = c.Pool.IdleWeightMax == 0
 		pc.DueWeight6H = c.Pool.DueWeight6H
 		pc.DueWeight1D = c.Pool.DueWeight1D
 		pc.DueWeight3D = c.Pool.DueWeight3D
@@ -414,8 +416,8 @@ func applyHotConfig(c *Config, live *livecfg.Holder, p *pool.Pool, up *upstream.
 			// 这两个漏了会让面板上「签到走客户端领取」勾了不生效，只能重启——
 			// 用户会以为是开关坏了（2026-12-09 现场问过一次）。
 			sc.CheckinViaClient = c.Schedule.CheckinViaClient
-				sc.CheckinGapMinSeconds = c.Schedule.CheckinGapMinSeconds
-				sc.CheckinGapMaxSeconds = c.Schedule.CheckinGapMaxSeconds
+			sc.CheckinGapMinSeconds = c.Schedule.CheckinGapMinSeconds
+			sc.CheckinGapMaxSeconds = c.Schedule.CheckinGapMaxSeconds
 			sc.ClientPath = c.Panel.ClientPath
 			if c.Schedule.Concurrency > 0 {
 				sc.Concurrency = c.Schedule.Concurrency

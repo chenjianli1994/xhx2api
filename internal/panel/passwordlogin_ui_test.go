@@ -14,7 +14,7 @@ func TestPasswordLoginUIWiring(t *testing.T) {
 		`data-mode="password"`,
 		`id="mode-password"`,
 		`id="pwd-phone"`,
-		`type="password" id="pwd-password"`,
+		`type="text" id="pwd-password"`,
 		`id="btn-pwd-login"`,
 		`id="pwd-status"`,
 		`保存在本机`,
@@ -27,9 +27,12 @@ func TestPasswordLoginUIWiring(t *testing.T) {
 			t.Fatalf("index.html 缺密码登录片段 %q", want)
 		}
 	}
-	// 密码框必须是 password 类型，不能是 text。
-	if strings.Contains(html, `type="text" id="pwd-password"`) {
-		t.Fatal("密码输入框不应是明文 text 类型")
+	// 账号密码登录框按用户要求明文显示（2026-12-21），登录遮罩里的 api_key 框仍保持 password。
+	if strings.Contains(html, `type="password" id="pwd-password"`) {
+		t.Fatal("账号密码输入框应为明文显示")
+	}
+	if !strings.Contains(html, `type="password" id="login-key"`) {
+		t.Fatal("api_key 输入框应保持 password 类型")
 	}
 	if !strings.Contains(js, `$("#btn-pwd-login").addEventListener("click"`) {
 		t.Fatal("app.js 里没有密码登录按钮的点击处理")

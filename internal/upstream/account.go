@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -125,7 +126,7 @@ func (c *Client) BalancePackages(ctx context.Context, a *auth.Auth) ([]CreditPac
 	if err != nil {
 		return nil, EntUsage{}, err
 	}
-	dailyExpire := c.dailyBatchExpiry(ctx, a)
+	dailyExpire, _ := c.earliestBatchExpiry(ctx, a, usage.Daily)
 	wallet := []struct {
 		name   string
 		value  int64
@@ -146,60 +147,31 @@ func (c *Client) BalancePackages(ctx context.Context, a *auth.Auth) ([]CreditPac
 	return packs, usage, nil
 }
 
-// dailyBatchExpiry 查 bills，取每日发放批次里最早的**未过期**到期时刻（unix 秒）。
-// 失败静默返回 0（构成页照常显示余额，只是到期分布缺这一列）。
-//
-// 用 income 口径：每日积分有效期 7 天，而 type=all 的窗口对重度账号只有 1~2 天，
-// 会把 5 天后才到期的那批整个漏掉，报出比实际更晚的到期时间。
-func (c *Client) dailyBatchExpiry(ctx context.Context, a *auth.Auth) int64 {
-	resp, err := c.doJSON(ctx, a, http.MethodGet, c.pointsBase()+BillsPath+"?"+BillsIncomeQuery, nil, c.authHeader(a))
-	if err != nil {
-		return 0
-	}
-	data, err := payloadOf(resp, "积分流水")
-	if err != nil {
-		return 0
-	}
-	now := time.Now()
-	var earliest int64
-	items, _ := data["items"].([]any)
-	for _, raw := range items {
-		item, _ := raw.(map[string]any)
-		if item == nil || text(item, "biz_type") != "daily_grant" {
-			continue
-		}
-		exp := parseRFC3339(text(item, "expire_at"))
-		if exp <= 0 || time.Unix(exp, 0).Before(now) {
-			continue
-		}
-		if earliest == 0 || exp < earliest {
-			earliest = exp
-		}
-	}
-	return earliest
-}
-
 // UserEntUsageDetailWithExpiry 在余额之外补上「最早会作废的那批积分」。
 //
 // balance 接口完全不返回到期时间（只有余额桶），所以模型里的 Expire 永远是 0，
 // 面板「到期」列与到期提醒卡片就一直是空的。真正带到期语义的只有积分流水：
 // 每笔 daily_grant 都有自己的 expire_at，上游按「失效时刻先后」扣减（FEFO），
-// 所以「最近会作废的那批」= 所有未过期批次里最早的那个 expire_at。
+// 所以「最近会作废的那批」= 所有未过期批次里还有剩余的最早一批。
 func (c *Client) UserEntUsageDetailWithExpiry(ctx context.Context, a *auth.Auth) (EntUsage, error) {
 	usage, err := c.UserEntUsageDetail(ctx, a)
 	if err != nil {
 		return usage, err
 	}
-	expire, points := c.earliestBatchExpiry(ctx, a)
+	expire, points := c.earliestBatchExpiry(ctx, a, usage.Daily)
 	usage.Expire, usage.ExpirePoints = expire, points
 	return usage, nil
 }
 
-// earliestBatchExpiry 返回「最早过期的那批每日积分」的到期时刻与它的积分额。
+// earliestBatchExpiry 返回「最早过期且还有剩余的那批每日积分」的到期时刻与剩余额。
 //
 // 只报时刻不够：账号余额里往往混着不会过期的奖励/充值积分，面板若拿可用总额
 // 去算「哪天会作废多少」，会得出「6490 分 5 天后全没」这种吓人的假数。
-func (c *Client) earliestBatchExpiry(ctx context.Context, a *auth.Auth) (expire, points int64) {
+//
+// dailyRemain 是 balance.daily_points（当前每日桶的剩余总额）。流水只给发放额，
+// 消费行没有批次信息；上游按到期先后扣减，所以从最早到期的批次开始扣掉
+// 「未过期发放合计 − dailyRemain」，扣空的最早批次不再算作即将到期。
+func (c *Client) earliestBatchExpiry(ctx context.Context, a *auth.Auth, dailyRemain int64) (expire, points int64) {
 	resp, err := c.doJSON(ctx, a, http.MethodGet, c.pointsBase()+BillsPath+"?"+BillsIncomeQuery, nil, c.authHeader(a))
 	if err != nil {
 		return 0, 0
@@ -226,12 +198,35 @@ func (c *Client) earliestBatchExpiry(ctx context.Context, a *auth.Auth) (expire,
 		}
 		byExpire[exp] += pts
 	}
+	if len(byExpire) == 0 {
+		return 0, 0
+	}
+	var total int64
+	exps := make([]int64, 0, len(byExpire))
 	for exp, pts := range byExpire {
-		if expire == 0 || exp < expire {
-			expire, points = exp, pts
+		total += pts
+		exps = append(exps, exp)
+	}
+	sort.Slice(exps, func(i, j int) bool { return exps[i] < exps[j] })
+	spent := total - dailyRemain
+	if spent < 0 {
+		spent = 0
+	}
+	for _, exp := range exps {
+		pts := byExpire[exp]
+		if spent > 0 {
+			take := pts
+			if spent < take {
+				take = spent
+			}
+			pts -= take
+			spent -= take
+		}
+		if pts > 0 {
+			return exp, pts
 		}
 	}
-	return expire, points
+	return 0, 0
 }
 
 // parseRFC3339 把上游时间戳（2006-01-02T15:04:05+08:00）转 unix 秒；解析不了返回 0。

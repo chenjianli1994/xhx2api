@@ -382,6 +382,15 @@
     return { plan_limit: "额度", soft_rate: "限流", session_dead: "登录态", gateway: "网关", busy: "排队", not_found: "404" }[kind] || "冷却";
   }
 
+  // last_error 只有在仍是「当前故障」时才进状态列：熔断期间一直显示；
+  // 其它错误（典型是空闲账号最后一次 499 客户端中止）只显示 10 分钟。
+  function showLastError(a, nowSec) {
+    if (!a.last_error) return false;
+    const now = nowSec === undefined ? Date.now() / 1000 : nowSec;
+    return a.breaker_until > now
+      || (a.last_error_at > 0 && now - a.last_error_at < LAST_ERROR_TTL_SEC);
+  }
+
   // 状态归类：筛选、异常条、排序分组三处必须用同一个口径，
   // 否则会出现「条上数了 3 个冷却、点进去只有 2 行」这种自相矛盾。
   // 优先级与 accountState() 一致：禁用 > 暂停 > 熔断/冷却 > 可用。
@@ -462,20 +471,34 @@
       }
     }
     const r = o.requests || {};
+    const todayReq = o.today_requests || 0;
     const successRate = r.total ? ((r.success / r.total) * 100).toFixed(1) + "%" : "-";
+    const ps = o.credit_summary || {};
+    const spent = ps.spent || 0;
+    const sampledAccounts = ps.real_accounts || 0;
+    const totalAccounts = ps.total_accounts || 0;
+    const creditFoot = !totalAccounts
+      ? "今日消耗"
+      : ps.real
+        ? `真实消耗 · ${sampledAccounts}/${totalAccounts} 号有采样`
+        : "估算 · 尚无余额采样";
+    const creditTip = ps.real
+      ? `今日真实消耗 ${fmtInt(spent)}：优先取上游今日消费流水（每 6 小时刷新），流水缺失时用余额差反推；${sampledAccounts}/${totalAccounts} 个账号有真实采样，未采样账号不计入。上游流水是账号级合计，含该号在 Magpie/官方客户端等其它入口的消耗，不能除以本网关的请求数当作单次价格。`
+      : `今日估算消耗 ${fmtInt(spent)}：token × 假设单价（0.25 分/千），尚未取得余额采样，仅供参考。`;
     const cards = [
       { label: "账号总数", value: c.total || 0, foot: `可用 ${c.healthy || 0} · 冷却 ${c.cooling || 0} · 禁用 ${c.disabled || 0}` },
       { label: "在途请求", value: c.in_flight || 0, foot: `RPM ${r.rpm ? r.rpm.toFixed(1) : "-"}`, cls: "accent" },
-      { label: "请求总数", value: fmtNum(r.total || 0), foot: `失败 ${fmtNum(r.failure || 0)}` },
-      { label: "成功率", value: successRate, foot: `P50 ${fmtDur(r.latency_p50_ms)} · P95 ${fmtDur(r.latency_p95_ms)}`, cls: "ok" },
+      { label: "本次进程请求", value: fmtNum(r.total || 0), foot: `今日 ${fmtNum(todayReq)} · 失败 ${fmtNum(r.failure || 0)}` },
+      { label: "成功率", value: successRate, foot: `本次进程 · P50 ${fmtDur(r.latency_p50_ms)} · P95 ${fmtDur(r.latency_p95_ms)}`, cls: "ok" },
       // Token 总量只统计上游给了 usage 的请求；未记账的条数必须一起露出来，
       // 否则「上游没回 usage」会被读成「这个池子特别省 token」。
       { label: "Token 总量", value: fmtNum(r.tokens_total || 0),
-        foot: r.unmetered ? `输入 + 输出 · ${fmtNum(r.unmetered)} 条未记账` : "输入 + 输出" },
+        foot: r.unmetered ? `本次进程累计 · ${fmtNum(r.unmetered)} 条未记账` : "本次进程累计 · 输入 + 输出" },
+      { label: "今日消耗积分", value: fmtInt(spent), foot: creditFoot, title: creditTip },
       { label: "运行时长", value: fmtDur((o.uptime_s || 0) * 1000), foot: "自进程启动" },
     ];
     $("#cards").innerHTML = cards.map((card) => `
-      <div class="card ${card.cls || ""}">
+      <div class="card ${card.cls || ""}"${card.title ? ` title="${esc(card.title)}"` : ""}>
         <div class="label">${esc(card.label)}</div>
         <div class="value">${esc(card.value)}</div>
         <div class="foot">${esc(card.foot || "")}</div>
@@ -497,7 +520,7 @@
   // 行内按钮走 tbody 的事件委托 + data-uid，所以重建单行不会丢事件绑定。
   // 今日积分：主数字是今天真实扣掉的积分（余额差），副数字是净增（签到到账 − 扣分）。
   //
-  // 为什么不用估算值当主数字：EstimateCredits 按「token × 假设单价（0.5 分/千）」
+  // 为什么不用估算值当主数字：EstimateCredits 按「token × 假设单价（0.25 分/千）」
   // 算，而 2026-12-07 实测同一天估算 635 分、余额只掉 7 分，差 90 倍；单价至今
   // 没有证据。余额差是唯一有实证的口径，所以它当主数字，估算只在没有采样时兜底
   // 并标注「估」。
@@ -564,9 +587,10 @@
     // fmtAgo 的文本随时间变。把「距今多少分钟」做成桶放进签名：
     // 完全不进签名 → 「3 分钟前」会冻住；按秒进签名 → 每轮都全表重建。
     const agoBucket = a.last_used ? Math.floor((Date.now() / 1000 - a.last_used) / 60) : -1;
+    const errFresh = showLastError(a, Date.now() / 1000) ? 1 : 0;
     return [
       a.uid, a.nickname, a.credits, maxCred, a.checked_in === todayStr() ? 1 : 0,
-      st.text, st.cls, st.tip || "", a.cooldown_note || "", a.last_error || "",
+      st.text, st.cls, st.tip || "", a.cooldown_note || "", a.last_error || "", a.last_error_at || 0, errFresh,
       a.in_flight || 0, a.total || 0, a.success || 0, a.avg_latency_ms || 0,
       agoBucket, a.has_refresh ? 1 : 0, a.has_password ? 1 : 0, a.disabled ? 1 : 0, a.paused ? 1 : 0,
       a.device_bound || "",
@@ -603,6 +627,10 @@
   // 上游正常续期周期实测 30 天。进度条拿它当满格基准：用一个「理想满值」而不是
   // 池内最大值，条才代表「这一张票还剩多少寿命」，而不是「跟别的号比谁更长」。
   const EXPIRY_FULL_DAYS = 30;
+  // 状态列里的 last_error 只当「当前告警」显示；空闲账号上最后一次 499 若没有
+  // 成功请求来覆盖，会一直挂着。超过 10 分钟就按历史记录处理（数据仍留在
+  // overview 与日志里供排障），冷却/熔断期间则始终显示。
+  const LAST_ERROR_TTL_SEC = 600;
 
   // 绝对时刻统一成「YYYY-MM-DD HH:mm」：tip 里的时刻要能直接对上游账单和
   // 客户端日志，相对时间（还剩 1.2 天）只放正文。
@@ -758,6 +786,9 @@
     actions.push(iconBtn("checkin", a.uid, "checkin", checkinTip, "", signed ? "ok" : "bad"));
     // 备注：改一次就写进账号文件（换机器打开面板也还在），显示在账号列第二行。
     actions.push(iconBtn("note", a.uid, "note", "设置备注（显示在账号列第二行，留空即清除）", ` data-note="${esc(a.note || "")}"`));
+    // 手写权重是低频设置动作，和备注一样属于一次性操作；留在权重列会把数字列
+    // 撑成三行，进而顶高整张账号表。
+    actions.push(iconBtn("weight", a.uid, "weight", "改手写权重（0.1–10，1 = 不干预）", ` data-weight="${a.weight_manual || 1}"`));
     // 登录到客户端：把该号凭证写进官方客户端的登录态文件并重启它。
     // 这条路的用处是去客户端里点「领取积分」——每日 300 只能在客户端里领
     // （验证码票据只能由客户端渲染进程内的 SDK 签发，面板复刻不出来）。
@@ -800,8 +831,7 @@
     const dueTag = DUE_LABEL[dueTier] || "";
     const weightTip = `最终权重 ${(a.weight || 0).toFixed(2)} = (1 + 到期加成 + 闲置补偿) × 手写权重 ${wm}`
       + (dueTag ? `；最近一批积分${dueTag}到期，已按对应档位加成` : "；最近没有临近到期的积分批次");
-    const weightCell = `<div class="n" title="${esc(weightTip)}">${(a.weight || 0).toFixed(2)}<span class="uid muted"> (×${wm})</span></div>
-      ${iconBtn("weight", a.uid, "weight", "改手写权重（1–10）", ` data-weight="${wm}"`)}`;
+    const weightCell = `<div class="n" title="${esc(weightTip)}">${(a.weight || 0).toFixed(2)}</div>`;
     // 自定义顺序下才给上移/下移：默认排序里「上移」没有意义（位置由排序决定）。
     if (state.accView.sort === "custom") {
       actions.unshift(iconBtn("ord-up", a.uid, "up", "上移一位"));
@@ -832,7 +862,7 @@
       ${renderSchedCell(a)}
       <td data-label="状态" title="${esc(st.tip || "")}"><span class="tag ${st.cls}">${esc(st.text)}</span>
         ${a.cooldown_note && (a.cooldown_until > now) ? `<div class="uid">${esc(a.cooldown_note)}</div>` : ""}
-        ${a.last_error && !(a.cooldown_until > now) ? `<div class="uid" title="${esc(a.last_error)}">${esc(a.last_error.slice(0, 40))}</div>` : ""}
+        ${showLastError(a, nowSec) ? `<div class="uid" title="${esc(a.last_error)}">${esc(a.last_error.slice(0, 40))}</div>` : ""}
       </td>
       <td class="num" data-label="权重">${weightCell}</td>
       <td class="num" data-label="速率" title="${esc(sp.tip)}"><span class="${sp.cls}">${esc(sp.text)}</span></td>
@@ -1095,10 +1125,11 @@
   //
   // 原来是七列表格，ID 和名称各占一列、上下文是 1000000 这种原始数字，
   // 扫一眼分不出哪个免费、哪个上下文大。改成卡片 + 人读的数值格式。
-  // 单价换算：实测（2026-10-26）x1 模型约 0.5 分/千 token，且每请求有 2 分下限。
+  // 单价换算：2026-12-22 受控实测 x1 约 0.25 分/千 token（x0.5 模型 25,604 输入 +
+  // 156 输出对应账单 −3 分反推），每请求下限 1 分。
   // 上游目录只给倍率不给单价，所以这里用「实测拟合的基准 × 目录倍率」估，
   // 界面上必须标「≈」，别让用户当账单。
-  const RATE_X1_PER_KTOKEN = 0.5;
+  const RATE_X1_PER_KTOKEN = 0.25;
 
   function multiplierOf(m) {
     const n = parseFloat(String(m.credits || "").replace("x", ""));
@@ -1200,7 +1231,7 @@
     if (d.default_model) meta += `　·　默认模型 ${d.default_model}`;
     $("#models-meta").textContent = meta;
     $("#models-billing").textContent =
-      "计费口径（实测）：每请求最低 1 分（2026-12-08 账单 99 条：96 条就是 1 分）；x1 约 0.5 分/千 token，倍率线性缩放。"
+      "计费口径（实测）：每请求最低 1 分（2026-12-08 账单 99 条：96 条就是 1 分）；x1 约 0.25 分/千 token，倍率线性缩放；缓存命中的输入不计费。"
       + "卡片上的单价是按目录倍率推算的估值，实际以积分流水为准。"
       + "　生图：POST /v1/images/generations（模型 raccoon-image-gen，实测不扣分、单张 20-200s，4K 档 136-148s）。"
       + "实测上游生图接口忽略 model 字段：gpt-image-1/2/2.5、dall-e-2/3 只是客户端别名，"
@@ -1316,7 +1347,7 @@
       fields: [
         { path: "pool.strategy", label: "选号策略", type: "select", options: [
           ["round_robin", "轮转（默认）"], ["priority", "优先级"], ["weighted_random", "加权随机"],
-          ["smooth_weighted", "平滑加权轮询"], ["least_inflight", "最少在途"],
+          ["smooth_weighted", "平滑加权轮询"], ["weight_priority", "权重优先"], ["least_inflight", "最少在途"],
         ] },
         { path: "pool.max_in_flight", label: "单号在途上限", type: "number", hint: "上游单号硬上限 5（第 6 个起立即 429，跨模型共享）；别调高" },
         { path: "pool.queue_wait", label: "名额等待", hint: "全部号都满时最多等多久，如 2s；0 = 不等" },
@@ -1542,6 +1573,8 @@
       case "smooth":
       case "swrr":
         return "smooth_weighted";
+      case "weighted_priority":
+        return "weight_priority";
       default:
         // 已规范的值（含空串）原样返回：空串让 select 落到默认首项是正确的语义。
         return raw;
@@ -1808,7 +1841,7 @@
     const tbody = $("#requests-table tbody");
     const events = d.events || [];
     if (!events.length) {
-      tbody.innerHTML = `<tr><td colspan="10" class="muted" style="padding:22px;text-align:center">还没有请求记录</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="11" class="muted" style="padding:22px;text-align:center">还没有请求记录</td></tr>`;
       return;
     }
     tbody.innerHTML = events.map((e) => {
@@ -1819,6 +1852,18 @@
       const tokens = e.usage_missing
         ? `<span class="muted" title="上游未返回 usage，这一条的用量未知">?</span>`
         : fmtNum(e.total_tokens || e.total || 0);
+      // 积分同样是估算值（未命中缓存的输入 + 输出 → token × 模型倍率，有每请求
+      // 下限）：上游只给账号级账单，不给逐请求扣分。缓存命中的 prompt 不计费，
+      // 所以这里不能用上面的 total_tokens 直接乘。上游没回 usage 时显示 ? 而不是 0。
+      const credits = e.usage_missing
+        ? `<span class="muted" title="上游未返回 usage，无法估算积分">?</span>`
+        : (e.credits_estimate_version >= 2
+          ? `<span title="按「未命中缓存的输入 + 输出」× 模型倍率估算的积分，非上游真实扣费；对账请看账号级今日消耗与上游流水">≈${fmtNum(e.credits || 0)}</span>`
+          // 旧记录当时按 total_tokens 直乘（含缓存命中），数值已作废；无法回溯每条
+          // 的 cached_tokens，所以不展示旧数字，避免把「≈23」误当成真实扣费。
+          : (e.credits > 0
+            ? `<span class="muted" title="旧口径估算（按总 token 含缓存命中），已作废；新请求按未命中缓存计算">旧口径</span>`
+            : `≈0`));
       return `<tr>
         <td class="nowrap">${fmtTime(e.time)}</td>
         <td><span class="tag blue">${esc(proto)}</span></td>
@@ -1828,6 +1873,7 @@
         <td class="num">${fmtDur(e.duration_ms)}</td>
         <td class="num">${fmtDur(e.ttfb_ms)}</td>
         <td class="num">${tokens}</td>
+        <td class="num">${credits}</td>
         <td>${c2paTag(e.c2pa_signer)}</td>
         <td>${e.error_kind ? `<span class="err-text" title="${esc(e.error || "")}">${esc(e.error_kind)}</span>` : (e.stream ? `<span class="tag">流式</span>` : "")}</td>
       </tr>`;

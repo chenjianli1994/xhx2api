@@ -289,9 +289,8 @@ main.content {
   margin-bottom: 14px;
   grid-template-columns: repeat(auto-fit, minmax(158px, 1fr));
 }
-/* 账号页固定 6 列：7 项时第 8 格空着，比「第一行 6 个、第二行 1 个」好看。
-   容器宽度不够时 auto-fit 会先降列数，不会横向溢出。 */
-.cards.six { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+/* 账号页固定 7 列；窄屏降为 4 列、手机再降为 2 列，避免长数字被挤压截断。 */
+.cards.seven { grid-template-columns: repeat(7, minmax(0, 1fr)); }
 
 .card {
   background: var(--surface);
@@ -686,6 +685,13 @@ table.grid tbody tr:last-child td { border-bottom: 0; }
 /* 账号表表头保留原始大小写：其他表用大写很好看，但这一列叫「速率(tok/s)」，
    大写会渲染成「速率(TOK/S)」，和面板里其它地方的速率单位写法不一致。 */
 #accounts-table thead th { text-transform: none; }
+
+/* 账号表一屏要扫十几个号：桌面端收窄单元格上下留白与行高，让权重只占一行，
+   积分余额等副行仍可读但不把整行顶高。卡片化的手机端保持自己的间距。 */
+@media (min-width: 761px) {
+  #accounts-table tbody td { padding-top: 5px; padding-bottom: 5px; line-height: 1.35; }
+  #accounts-table .cred-cell .bar { margin-top: 2px; }
+}
 
 .dot {
   display: inline-block;
@@ -1187,8 +1193,12 @@ input::placeholder, textarea::placeholder { color: var(--ink-3); }
 [data-theme="dark"] #toast.warn { color: #10131a; }
 
 /* ══ 响应式：平板 ═══════════════════════════════════════════════════════ */
+@media (max-width: 1400px) {
+  .cards.seven { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+
 @media (max-width: 1180px) {
-  .cards.six { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .cards.seven { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 
 @media (max-width: 900px) {
@@ -1261,7 +1271,8 @@ input::placeholder, textarea::placeholder { color: var(--ink-3); }
   .topbar .ttl { font-size: 15px; }
   .topbar .sep, .topbar .meta { display: none; }
   .topbar .btn { padding: 5px 9px; font-size: 12px; }
-  .cards.six { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cards.seven { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cards.seven > .card:last-child:nth-child(odd) { grid-column: span 2; }
   .card .value { font-size: 20px; }
 
   .toolbar { padding: 9px 11px; gap: 8px; }

@@ -998,7 +998,7 @@ func (h *Handler) serveImage(w http.ResponseWriter, r *http.Request, started tim
 		if tr != nil {
 			tr.prompt, tr.completion, tr.total = promptTokens, completionTokens, total
 		}
-		h.recordUsage(tr, upstream.ImageModelID, false, promptTokens, completionTokens, total, elapsed)
+		h.recordUsage(tr, upstream.ImageModelID, false, promptTokens, completionTokens, total, 0, elapsed)
 		body := reply.Body
 		// b64_json 时完全不碰磁盘：客户端明确要 base64，没必要为它写一份。
 		if format != "b64_json" && h.canServeURL() {

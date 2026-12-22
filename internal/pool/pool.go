@@ -58,6 +58,10 @@ const (
 	// 的权重累加进 current，每次选 current 最大的再减去总权重，既精确按权重
 	// 分配、又不会连续重复。权重口径与 weighted_random 完全一致（weightOf）。
 	StrategySmoothWeighted Strategy = "smooth_weighted"
+	// StrategyWeightPriority 按最终权重（weightOf：手写权重 × 到期/闲置加成）从高到低选，
+	// 同权重内轮转。与 smooth_weighted 的「按比例分摊」不同：低权重号只在高权重号
+	// 都不可用（在途满/冷却/禁用/被排除）时才会被选中——会话重新选号时优先挑权重高的。
+	StrategyWeightPriority Strategy = "weight_priority"
 )
 
 // ParseStrategy 校验策略名。
@@ -71,13 +75,15 @@ func ParseStrategy(raw string) (Strategy, error) {
 		return StrategyWeighted, nil
 	case StrategySmoothWeighted, "smooth", "swrr":
 		return StrategySmoothWeighted, nil
+	case StrategyWeightPriority, "weighted_priority":
+		return StrategyWeightPriority, nil
 	// "least_in_flight" 是历史别名：旧面板的 <select> 曾把这个带下划线的值写进
 	// config.json。它必须继续解析成功，否则旧配置升级即报「未知选号策略」；
 	// 归一成规范值后，/status 与面板回显也就跟着变成 least_inflight 了。
 	case StrategyLeastInflight, "least", "least_in_flight":
 		return StrategyLeastInflight, nil
 	}
-	return StrategyRoundRobin, fmt.Errorf("未知选号策略 %q（可选 round_robin/priority/weighted_random/least_inflight/smooth_weighted）", raw)
+	return StrategyRoundRobin, fmt.Errorf("未知选号策略 %q（可选 round_robin/priority/weighted_random/least_inflight/smooth_weighted/weight_priority）", raw)
 }
 
 // 到期积分分档的判档窗口与默认加成，移植自 workbuddy2api 的
@@ -118,6 +124,9 @@ type Config struct {
 	PlanCool      time.Duration // 额度不足冷却（0 = 到次日 04:00）
 	IdleWeightPer time.Duration // 每闲置多久权重 +1
 	IdleWeightMax float64       // 权重上限
+	// IdleWeightDisabled 关闭闲置补偿（config: pool.idle_weight_max=0）。裸构造
+	// 收不到显式 0，只有 main 装配时才会置 true，避免把零值误当「关闭」。
+	IdleWeightDisabled bool
 	// DueWeight6H/1D/3D/7D 是到期积分四档的固定加成（config: pool.due_weight_*）。
 	// 0 = 关闭该档（显式关掉是有效配置，不能用 <=0 当「未配置」吞掉）。
 	DueWeight6H float64
@@ -150,6 +159,7 @@ type Entry struct {
 	CreditExpirePoints int64  `json:"credit_expire_points,omitempty"`
 	CheckedIn          string `json:"checked_in"`
 	LastError          string `json:"last_error,omitempty"`
+	LastErrorAt        int64  `json:"last_error_at,omitempty"`
 	LastUsed           int64  `json:"last_used"`
 	LastSuccess        int64  `json:"last_success"`
 	Total              int64  `json:"total"`
@@ -247,7 +257,9 @@ func normalizeConfig(cfg Config) Config {
 	if cfg.IdleWeightPer <= 0 {
 		cfg.IdleWeightPer = 30 * time.Minute
 	}
-	if cfg.IdleWeightMax <= 0 {
+	if cfg.IdleWeightDisabled {
+		cfg.IdleWeightMax = 0
+	} else if cfg.IdleWeightMax <= 0 {
 		cfg.IdleWeightMax = 5
 	}
 	// 到期档权重只挡负值：0 是「关闭该档」的有效配置（见 Config 字段注释），
@@ -412,6 +424,7 @@ func (p *Pool) Add(a *auth.Auth) {
 		st.SessionDead = 0
 		st.Disabled = false
 		st.LastError = ""
+		st.LastErrorAt = 0
 		if st.CooldownKind == "session_dead" {
 			st.CooldownUntil = 0
 			st.CooldownKind = ""
@@ -596,6 +609,8 @@ func (p *Pool) pickLocked(exclude map[string]bool, minCredits int64, requireUnde
 		chosen = p.pickWeighted(candidates, now)
 	case StrategySmoothWeighted:
 		chosen = p.pickSmoothWeighted(candidates, now)
+	case StrategyWeightPriority:
+		chosen = p.pickWeightPriority(candidates, now)
 	case StrategyLeastInflight:
 		chosen = p.pickLeastInflight(candidates, inflight)
 	default:
@@ -712,6 +727,39 @@ func (p *Pool) pickSmoothWeighted(candidates []string, now time.Time) string {
 	return best
 }
 
+// pickWeightPriority 取当前 weightOf 最大的候选；并列时走轮转，避免同等权重的
+// 账号里永远只选池内靠前的那个。权重口径与 smooth_weighted 相同。
+//
+// 与 smooth_weighted 的语义差别：smooth 给每个号按比例分流量（9:4 交错），
+// 本函数是「先用满权重最高的那一档，不可用时才让位给下一档」。
+func (p *Pool) pickWeightPriority(candidates []string, now time.Time) string {
+	if len(candidates) == 0 {
+		return ""
+	}
+	best := math.Inf(-1)
+	for _, uid := range candidates {
+		w := p.weightOf(p.states[uid], now)
+		if math.IsNaN(w) {
+			// NaN 与任何数比较都为 false，不拦会让整个号在比较里消失。
+			w = swrrFloorWeight
+		}
+		if w > best {
+			best = w
+		}
+	}
+	tied := make([]string, 0, len(candidates))
+	for _, uid := range candidates {
+		w := p.weightOf(p.states[uid], now)
+		if math.IsNaN(w) {
+			w = swrrFloorWeight
+		}
+		if w >= best-1e-9 {
+			tied = append(tied, uid)
+		}
+	}
+	return p.pickRoundRobin(tied)
+}
+
 // resetSWRRLocked 把全部账号的平滑轮询累加器归零（调用方持锁）。
 func (p *Pool) resetSWRRLocked() {
 	for _, st := range p.states {
@@ -757,12 +805,14 @@ func (p *Pool) pickLeastInflight(candidates []string, inflight map[string]int) s
 // 正向加成。闲置项单独按 IdleWeightMax 封顶（与上游一致），不是把总量钳到 5。
 func (p *Pool) weightOf(st *State, now time.Time) float64 {
 	idle := 0.0
-	if st.LastUsed > 0 {
-		if d := now.Sub(time.Unix(st.LastUsed, 0)); d > 0 {
-			idle = float64(d) / float64(p.cfg.IdleWeightPer)
+	if !p.cfg.IdleWeightDisabled {
+		if st.LastUsed > 0 {
+			if d := now.Sub(time.Unix(st.LastUsed, 0)); d > 0 {
+				idle = float64(d) / float64(p.cfg.IdleWeightPer)
+			}
+		} else {
+			idle = p.cfg.IdleWeightMax // 从未用过的号给满闲置补偿，尽快试水
 		}
-	} else {
-		idle = p.cfg.IdleWeightMax // 从未用过的号给满闲置补偿，尽快试水
 	}
 	if idle > p.cfg.IdleWeightMax {
 		idle = p.cfg.IdleWeightMax
@@ -835,6 +885,7 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 	// temperature 400 给 5 个号各记了失败，成功率被拖到 21%-35%）。
 	if kind != nil && (*kind == "client" || *kind == "none") {
 		st.LastError = truncateText(message, 200)
+		st.LastErrorAt = now.Unix()
 		p.markDirtyLocked()
 		return
 	}
@@ -854,6 +905,7 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 		st.SessionDead = 0
 		st.LastSuccess = now.Unix()
 		st.LastError = ""
+		st.LastErrorAt = 0
 		st.SoftRateLevel = 0
 		st.CooldownUntil = 0
 		st.CooldownKind = ""
@@ -866,6 +918,7 @@ func (p *Pool) release(uid string, kind *ErrKind, message string, latency time.D
 	st.Fail++
 	st.FailCount++
 	st.LastError = truncateText(message, 200)
+	st.LastErrorAt = now.Unix()
 	p.applyPenaltyLocked(st, *kind, now)
 	p.markDirtyLocked()
 }
@@ -977,7 +1030,7 @@ func (p *Pool) List() []Entry {
 			FailCount: st.FailCount, InFlight: st.InFlight,
 			Credits: firstNonZero(st.Credits, snap.Credit), CreditAt: snap.CreditAt,
 			CreditExpire: st.CreditExpire, CreditExpirePoints: st.CreditExpirePoints,
-			CheckedIn: snap.CheckedIn, LastError: st.LastError,
+			CheckedIn: snap.CheckedIn, LastError: st.LastError, LastErrorAt: st.LastErrorAt,
 			LastUsed: st.LastUsed, LastSuccess: st.LastSuccess,
 			Total: st.Total, Success: st.Success, Fail: st.Fail,
 			AvgLatencyMS: st.AvgLatencyMS, SessionDead: st.SessionDead,
@@ -1053,6 +1106,7 @@ func (p *Pool) SetDisabled(uid string, disabled bool) bool {
 		st.BreakerUntil = 0
 		st.SessionDead = 0
 		st.LastError = ""
+		st.LastErrorAt = 0
 	}
 	p.markDirtyLocked()
 	return true
@@ -1089,6 +1143,7 @@ func (p *Pool) Revive(uid string) bool {
 	st.FailCount = 0
 	st.SessionDead = 0
 	st.LastError = ""
+	st.LastErrorAt = 0
 	p.markDirtyLocked()
 	return true
 }

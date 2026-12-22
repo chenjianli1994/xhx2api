@@ -106,6 +106,39 @@ func (p *Panel) accountViews(entries []pool.Entry) []accountView {
 	return out
 }
 
+// creditSummary 是账号页顶部「今日消耗积分」卡的聚合口径。
+//
+// 只要有账号拿到了真实采样（余额差 / 上游今日消费流水），主数字就只合计这些
+// 真实值；估算值按 token 假设单价算，实测可能偏一个数量级，不能混进真实合计。
+// 覆盖账号数一并下发，避免把「只有 1 个号有采样」误读成全池全天只花了这么多。
+// 一个真实采样都没有时才退回估算合计，并由 Real=false 让前端标成「估算」。
+type creditSummary struct {
+	Spent         float64 `json:"spent"`
+	Real          bool    `json:"real"`
+	RealAccounts  int     `json:"real_accounts"`
+	TotalAccounts int     `json:"total_accounts"`
+}
+
+func summarizeCreditSpend(accounts []accountView) creditSummary {
+	out := creditSummary{TotalAccounts: len(accounts)}
+	var estimated float64
+	for _, a := range accounts {
+		if a.TodaySpentReal {
+			out.RealAccounts++
+			out.Spent += a.TodaySpent
+			continue
+		}
+		estimated += a.TodayCredits
+	}
+	if out.RealAccounts > 0 {
+		out.Real = true
+		out.Spent = usage.Round2(out.Spent)
+		return out
+	}
+	out.Spent = usage.Round2(estimated)
+	return out
+}
+
 // accountWeight 设置手写权重。
 func (p *Panel) accountWeight(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")

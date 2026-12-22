@@ -28,6 +28,7 @@ import (
 	"github.com/rsfree/xhx2api/internal/reqlog"
 	"github.com/rsfree/xhx2api/internal/session"
 	"github.com/rsfree/xhx2api/internal/upstream"
+	"github.com/rsfree/xhx2api/internal/usage"
 )
 
 // testEnv 是一套「网关 + 假上游」的测试装置。
@@ -3025,6 +3026,44 @@ func TestRequestLogKeepsRealUsage(t *testing.T) {
 	}
 	if got := env.reqLog.Metrics().Unmetered; got != 0 {
 		t.Fatalf("有 usage 却被记成未记账 %d 条", got)
+	}
+}
+
+// TestRequestLogCarriesEstimatedCredits 守请求明细里的「积分」列。
+//
+// 上游不给逐请求扣分，只给账号级账单；网关按 token × 模型倍率算出的是估算值，
+// 但它必须随请求日志一起落盘，否则面板请求明细永远看不到这一项，只会看到
+// 账号级「今日消耗积分」却对不上单笔。
+func TestRequestLogCarriesEstimatedCredits(t *testing.T) {
+	env := setupEnvWith(t, sseChat("raccoon-8c4485", "你好"), func(c *Config) {
+		c.Usage = usage.New("")
+	})
+	resp := env.post(t, "/v1/chat/completions", map[string]any{
+		"model":    "raccoon-8c4485",
+		"stream":   true,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatalf("读流失败: %v", err)
+	}
+	ev := waitEvent(t, env.reqLog)
+	if ev.UsageMissing {
+		t.Fatalf("有 usage 却标成缺失: %+v", ev)
+	}
+	// 计费模型总 19 token、倍率 x1：EstimateCredits 先算出不到 1 分，再被
+	// 「单笔下限 1 分」抬起，所以请求明细显示 ≈1。
+	if ev.Credits != 1 {
+		t.Fatalf("credits = %v，期望 1（倍率 x1、总 19 token、单笔下限）", ev.Credits)
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("序列化失败: %v", err)
+	}
+	if !strings.Contains(string(raw), `"credits":1`) {
+		t.Fatalf("请求日志 JSON 里没有 credits 字段: %s", raw)
+	}
+	if ev.CreditsVersion != 2 || !strings.Contains(string(raw), `"credits_estimate_version":2`) {
+		t.Fatalf("新请求必须标积分口径版本 2（缓存感知）: %s", raw)
 	}
 }
 
