@@ -70,6 +70,17 @@ func dialCDP(wsURL string) (*cdpConn, error) {
 
 func (c *cdpConn) Close() error { return c.ws.Close() }
 
+// enableFocusEmulation 让页面按「已聚焦」处理输入。
+//
+// 2026-12-23 实测：客户端窗口退到后台时，本机 CDP 的 Input.dispatchMouseEvent
+// 每条要等约 5 秒才回包（Page.bringToFront 无效）。一条 50 点的滑块轨迹因此拖了
+// 约 4 分钟，面板上的验证码看着像没人动；坐标点击也因按下/抬起相隔十秒而落空。
+// 打开焦点仿真后同一条命令 3–29 毫秒返回。覆盖仅属于本次 CDP 连接，断开即撤销。
+func (c *cdpConn) enableFocusEmulation() error {
+	_, err := c.call("Emulation.setFocusEmulationEnabled", map[string]any{"enabled": true})
+	return err
+}
+
 // call 发一条 CDP 命令并等它的响应（跳过事件与无关消息）。
 func (c *cdpConn) call(method string, params any) (json.RawMessage, error) {
 	c.id++
@@ -170,13 +181,6 @@ const claimButtonJS = `(() => {
   }
   return JSON.stringify({x: x, y: y, hit: hit, blocker: blocker});
 })()`
-
-// captchaOpenJS 判断阿里云验证码弹窗是否已经弹出。
-//
-// 2026-12-09 实测：点「领取积分」后上游并不是每次都会放行——有的号直接到账，
-// 有的号会弹 aliyunCaptcha-window-popup 要滑块。弹窗一出现，按钮就变成
-// 「领取中」且尺寸归零，页面看起来像「按钮消失了」，但其实一分没领到。
-const captchaOpenJS = `!!document.getElementById('aliyunCaptcha-window-popup')`
 
 // claimStateJS 返回领取按钮当前的文案，用来区分「领取中」「重新领取」这些中间态。
 const claimStateJS = `(() => {

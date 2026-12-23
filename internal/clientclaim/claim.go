@@ -153,6 +153,9 @@ func claimDailyLocked(ctx context.Context, d auth.Data, opt Options) (Result, er
 		return res, err
 	}
 	defer conn.Close()
+	if ferr := conn.enableFocusEmulation(); ferr != nil {
+		opt.Logf("开启输入焦点仿真失败（点击与拖滑块可能变慢）: %v", ferr)
+	}
 
 	// 5) 等「领取积分」按钮出现（页面还要异步拉一次 setting_info，冷启动更慢）。
 	// 等待期间顺手查服务端状态：已经领过的号不必等满超时，3-5 秒就能给结论。
@@ -356,12 +359,14 @@ func waitClaimResult(ctx context.Context, conn *cdpConn, opt *Options, d auth.Da
 			res.Status = StatusStuck
 			res.Detail = "等待领取结果时请求被取消"
 			res.Elapsed = time.Since(start)
-			return blocked, true
+			return false, true
 		case <-time.After(1000 * time.Millisecond):
 		}
 
-		if open, _ := conn.evalString(captchaOpenJS); strings.TrimSpace(open) == "true" {
-			blocked = true
+		// 滑块一露头就立刻交回上层去拖。原先只记下 blocked 继续等满 ClaimTimeout（60 秒），
+		// 用户看到的是验证码挂在那里一分钟没人碰。按可见性判断而不是节点是否存在。
+		if st, cerr := conn.readCaptchaSlider(); cerr == nil && st.Shown {
+			return true, false
 		}
 
 		// 服务端的领取状态是最硬的证据：status 从 claimable 变成 claimed 就一定是领到了。
@@ -377,7 +382,7 @@ func waitClaimResult(ctx context.Context, conn *cdpConn, opt *Options, d auth.Da
 				res.Detail = "客户端领取到账：服务端已标记为已领取"
 			}
 			res.Elapsed = time.Since(start)
-			return blocked, true
+			return false, true
 		}
 
 		if baselineOK {
@@ -385,26 +390,24 @@ func waitClaimResult(ctx context.Context, conn *cdpConn, opt *Options, d auth.Da
 				res.Status = StatusClaimed
 				res.Detail = fmt.Sprintf("客户端领取到账：每日积分 %.0f → %.0f", before, after)
 				res.Elapsed = time.Since(start)
-				return blocked, true
+				return false, true
 			}
-		} else if !blocked {
-			// 查不到余额时退回界面判断，但必须确认没出现验证码弹窗。
+		} else {
+			// 查不到余额时退回界面判断，但必须确认没出现验证码弹窗（上面的网络调用期间可能刚弹出来）。
+			if st, cerr := conn.readCaptchaSlider(); cerr == nil && st.Shown {
+				return true, false
+			}
 			if cur, _ := conn.evalString(claimButtonJS); strings.TrimSpace(cur) == "" {
 				if st, _ := conn.evalString(claimStateJS); strings.TrimSpace(st) != "重新领取" {
 					res.Status = StatusClaimed
 					res.Detail = "按钮已消失且未出现人机验证（本次未能查余额，按客户端行为视为成功）"
 					res.Elapsed = time.Since(start)
-					return blocked, true
+					return false, true
 				}
 			}
 		}
-
-		// 按钮回到「重新领取」且出现过验证码 = 这一轮没通过，交回上层关窗重点。
-		if st, _ := conn.evalString(claimStateJS); strings.TrimSpace(st) == "重新领取" && blocked {
-			return blocked, false
-		}
 	}
-	return blocked, false
+	return false, false
 }
 
 // dailyPoints 读该账号当前「每日积分」余额，用作到账判断的基线/结果。

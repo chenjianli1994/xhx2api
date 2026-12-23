@@ -60,7 +60,7 @@ OpenAI / Anthropic 兼容的多账号 LLM 网关：把上游 `raccoon-*` / `sn-*
 | 流式半截、缺 `finish_reason`、流内错误帧 | `docs/方案/上游契约与实测基线.md` | `internal/server/messages_stream.go` |
 | 签到全 skipped、报「未绑设备」、积分没到账 | `docs/方案/账号与积分签到.md` | `internal/scheduler`、`upstream.BindDevice` |
 | 已禁用账号还要签到吗、签到被跳过 | `docs/方案/账号与积分签到.md` | `scheduler.checkinAll`（不看 `Disabled`）、`schedule.include_disabled_in_tasks`（只管保活/刷余额） |
-| 签到弹阿里云滑块「请按住滑块」、日志「人机验证拦下」 | `docs/方案/账号与积分签到.md` | `internal/clientclaim/cdp.go` 的 `solveCaptchaSlider`/`dragSlider`、`internal/clientclaim/slider_path.go`；弹窗可见性按矩形面积判（DOM 常驻） |
+| 签到弹阿里云滑块「请按住滑块」、日志「人机验证拦下」 | `docs/方案/账号与积分签到.md` | `internal/clientclaim/cdp.go` 的 `solveCaptchaSlider`/`dragSlider`、`internal/clientclaim/slider_path.go`；后台窗口的 Input.dispatchMouseEvent 被约 5 秒节流（拖滑块要 4 分钟），领取时开 `Emulation.setFocusEmulationEnabled` 降到毫秒级；滑块可见立即交上层拖、不等满 60 秒 |
 | 点「领取积分」或关弹窗后客户端跳到活动页（「立即参与」卡片）、本轮没领到 | `docs/方案/账号与积分签到.md` | `internal/clientclaim/claim.go` 的 `clickClaimButton`（点击前重取坐标、`Hit=false` 走元素 click）、`claimReaction`/`goneMeansNavigated`（地址变了就 `goBack`）、`internal/clientclaim/cdp.go` 的 `popupCloseJS`（关闭类按钮直接 `el.click()`） |
 | uid 是 `pu-…`、账号导入成功但请求全 400 | `docs/方案/账号与积分签到.md` | `upstream.ConfirmIAM` |
 | 账号密码登录、密码登录报错 | `docs/方案/账号与积分签到.md` | `POST /panel/api/login/password`（`panel.passwordLogin` → `upstream.LoginWithPassword`，AES 加密换票；密码+国家码+手机号存本机 `auths/*.json` 0600 供续期重登，不进日志/查询接口）；IAM 票无独立 refresh，默认 `/refresh` 不可续期，但保存密码的号点「续期凭证」走 `accountReloginWithPassword` 重新登录续 30 天 |
