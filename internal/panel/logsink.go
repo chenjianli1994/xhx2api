@@ -254,7 +254,7 @@ func (s *logSink) readDay(date string, limit int) ([]LogLine, error) {
 		// 落盘行是「2006-01-02 15:04:05 正文」；Time 只留「12-11 17:12:25」，
 		// 跨天查看时比纯 HH:MM:SS 少一次心算。
 		if len(raw) > len(logStampLayout)+1 && raw[4] == '-' && raw[7] == '-' && raw[10] == ' ' && raw[13] == ':' {
-			line.Time = raw[5 : len(logStampLayout)]
+			line.Time = raw[5:len(logStampLayout)]
 			line.Text = raw[len(logStampLayout)+1:]
 		}
 		if len(tail) == cap(tail) {

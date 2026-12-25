@@ -114,8 +114,7 @@ func TestSanitizeGuiParagraphInlineKeepsFollowingText(t *testing.T) {
 	}
 }
 
-
-	// file-reference 提示句：只改 @ 的字面写法，语义保持。
+// file-reference 提示句：只改 @ 的字面写法，语义保持。
 func TestSanitizeFileReferenceTokens(t *testing.T) {
 	in := "Tokens prefixed with @ are paths the user explicitly referenced."
 	out := SanitizeText(in, on())

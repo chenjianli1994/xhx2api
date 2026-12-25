@@ -262,7 +262,8 @@ func TestAccountLockedBackoffCapsAndResets(t *testing.T) {
 	}
 }
 
-func TestSessionDeadDisablesAfterThree(t *testing.T) {	p := newTestPool(t, "a")
+func TestSessionDeadDisablesAfterThree(t *testing.T) {
+	p := newTestPool(t, "a")
 	p.Configure(func(c *Config) { c.SoftRateBase = time.Second })
 	for i := 0; i < 3; i++ {
 		lease, err := p.Pick(nil, 0)

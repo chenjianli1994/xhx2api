@@ -12,8 +12,8 @@ import (
 // 填反的人以为间隔生效了，实际一次都不停）。
 func TestNormalizeGapClamp(t *testing.T) {
 	cases := []struct {
-		name         string
-		in           Config
+		name             string
+		in               Config
 		wantMin, wantMax int
 	}{
 		{"默认不动", Config{CheckinGapMinSeconds: 20, CheckinGapMaxSeconds: 30}, 20, 30},

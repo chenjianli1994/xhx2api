@@ -86,7 +86,7 @@ OpenAI / Anthropic 兼容的多账号 LLM 网关：把上游 `raccoon-*` / `sn-*
 - **账号表走行签名增量更新**（`accRowSig` / `renderAccounts`），新增会显示在行里的字段必须同时进签名；筛选/排序/分页顺序固定「过滤 → 排序 → 分页」，状态口径只有 `accStatus()` 一处。
 - **`SaveConfig` 合并语义 vs `ReplaceConfig` 整体语义不能混**；集合型配置段（`setSectionKeys`）必须整段替换，否则面板删掉的行保存后又冒出来。
 - **不编造数值**：缺证据的结论只能登记为「待证」，不得写成已落地或填推断值。
-- `auths/`、`data/`、`config.json` 永不入库；请求归档不含正文；日志不打印 token（用 `auth.MaskToken`）。
+- `auths/`、`data/` 与 `-config` 指向的配置文件永不入库；请求归档不含正文；日志不打印 token（用 `auth.MaskToken`）。
 - 注释写「为什么」不写「做了什么」；提交信息用中文并列出改动的功能点。
 - 不按进程名批量杀进程（用「端口 → PID」定位）；常驻服务交给计划任务启动，不要挂在 agent 会话的进程树下。
 - 不修改运行时产物与生成物：`data/`、`auths/`、`generated-images/`、`*.exe`、`*.pid`。
