@@ -163,22 +163,24 @@ func (c *Client) UserEntUsageDetailWithExpiry(ctx context.Context, a *auth.Auth)
 	return usage, nil
 }
 
-// earliestBatchExpiry 返回「最早过期且还有剩余的那批每日积分」的到期时刻与剩余额。
+// batchLeft 是一批未过期每日积分在 FEFO 扣减后的剩余。
+type batchLeft struct {
+	Expire int64 // unix 秒
+	Points int64
+}
+
+// batchExpiryLeft 返回所有未过期每日积分批次的剩余分布（按到期时刻升序）。
 //
-// 只报时刻不够：账号余额里往往混着不会过期的奖励/充值积分，面板若拿可用总额
-// 去算「哪天会作废多少」，会得出「6490 分 5 天后全没」这种吓人的假数。
-//
-// dailyRemain 是 balance.daily_points（当前每日桶的剩余总额）。流水只给发放额，
-// 消费行没有批次信息；上游按到期先后扣减，所以从最早到期的批次开始扣掉
-// 「未过期发放合计 − dailyRemain」，扣空的最早批次不再算作即将到期。
-func (c *Client) earliestBatchExpiry(ctx context.Context, a *auth.Auth, dailyRemain int64) (expire, points int64) {
+// 流水只给发放额，消费行没有批次信息；上游按到期先后扣减，所以从最早到期的
+// 批次开始扣掉「未过期发放合计 − dailyRemain」。扣空的批次不再返回。
+func (c *Client) batchExpiryLeft(ctx context.Context, a *auth.Auth, dailyRemain int64) []batchLeft {
 	resp, err := c.doJSON(ctx, a, http.MethodGet, c.pointsBase()+BillsPath+"?"+BillsIncomeQuery, nil, c.authHeader(a))
 	if err != nil {
-		return 0, 0
+		return nil
 	}
 	data, err := payloadOf(resp, "积分流水")
 	if err != nil {
-		return 0, 0
+		return nil
 	}
 	now := time.Now()
 	byExpire := map[int64]int64{}
@@ -199,7 +201,7 @@ func (c *Client) earliestBatchExpiry(ctx context.Context, a *auth.Auth, dailyRem
 		byExpire[exp] += pts
 	}
 	if len(byExpire) == 0 {
-		return 0, 0
+		return nil
 	}
 	var total int64
 	exps := make([]int64, 0, len(byExpire))
@@ -212,6 +214,7 @@ func (c *Client) earliestBatchExpiry(ctx context.Context, a *auth.Auth, dailyRem
 	if spent < 0 {
 		spent = 0
 	}
+	left := make([]batchLeft, 0, len(exps))
 	for _, exp := range exps {
 		pts := byExpire[exp]
 		if spent > 0 {
@@ -223,10 +226,58 @@ func (c *Client) earliestBatchExpiry(ctx context.Context, a *auth.Auth, dailyRem
 			spent -= take
 		}
 		if pts > 0 {
-			return exp, pts
+			left = append(left, batchLeft{Expire: exp, Points: pts})
 		}
 	}
-	return 0, 0
+	return left
+}
+
+// earliestBatchExpiry 返回「最早过期且还有剩余的那批每日积分」的到期时刻与剩余额。
+//
+// 只报时刻不够：账号余额里往往混着不会过期的奖励/充值积分，面板若拿可用总额
+// 去算「哪天会作废多少」，会得出「6490 分 5 天后全没」这种吓人的假数。
+func (c *Client) earliestBatchExpiry(ctx context.Context, a *auth.Auth, dailyRemain int64) (expire, points int64) {
+	left := c.batchExpiryLeft(ctx, a, dailyRemain)
+	if len(left) == 0 {
+		return 0, 0
+	}
+	return left[0].Expire, left[0].Points
+}
+
+// ExpirySummary 是一次到期体检：最早作废批次，以及 1/3/7 天内会作废的积分合计。
+//
+// 三档是累进的（Within3d 含 Within1d，Within7d 含 Within3d），只统计每日积分批次；
+// 每月/奖励/充值桶上游不给到期时间，不计入。
+type ExpirySummary struct {
+	EarliestExpire int64 `json:"earliest_expire"`
+	EarliestPoints int64 `json:"earliest_points"`
+	Within1d       int64 `json:"within_1d"`
+	Within3d       int64 `json:"within_3d"`
+	Within7d       int64 `json:"within_7d"`
+}
+
+// ExpirySummary 汇总该账号各批次每日积分的到期分布。
+func (c *Client) ExpirySummary(ctx context.Context, a *auth.Auth, dailyRemain int64) ExpirySummary {
+	var s ExpirySummary
+	left := c.batchExpiryLeft(ctx, a, dailyRemain)
+	if len(left) == 0 {
+		return s
+	}
+	s.EarliestExpire, s.EarliestPoints = left[0].Expire, left[0].Points
+	now := time.Now().Unix()
+	for _, b := range left {
+		secs := b.Expire - now
+		if secs <= int64(24*time.Hour/time.Second) {
+			s.Within1d += b.Points
+		}
+		if secs <= int64(72*time.Hour/time.Second) {
+			s.Within3d += b.Points
+		}
+		if secs <= int64(7*24*time.Hour/time.Second) {
+			s.Within7d += b.Points
+		}
+	}
+	return s
 }
 
 // parseRFC3339 把上游时间戳（2006-01-02T15:04:05+08:00）转 unix 秒；解析不了返回 0。

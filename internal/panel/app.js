@@ -33,7 +33,9 @@
     // 切筛选不发请求，也不改 10 秒轮询节奏。
     // 默认按「最近调用」排序：最近用过的排前面，没调过的沉底。
     // 「异常优先」仍保留为可选项（accRank 只给那个选项用）。
-    accView: { q: "", status: "all", sort: "last_used", size: 50, page: 1 },
+    // group: "all" / "none"（未分组）/ 具体组名。分组是纯展示筛选，
+    // 不影响选号；整组开关走 /panel/api/accounts/groups/toggle。
+    accView: { q: "", status: "all", group: "all", sort: "last_used", size: 50, page: 1 },
     // 批量操作选中集合（uid）。只存 uid，跨页/跨筛选保留——「先筛出异常号、
     // 再逐个勾选」是这个页面最常见的用法，翻页就清空会让人白勾一遍。
     accSel: new Set(),
@@ -421,6 +423,14 @@
   }
 
   function accMatch(a, v) {
+    if (v.group && v.group !== "all") {
+      const g = groupOf(a);
+      if (v.group === "none") {
+        if (g) return false;
+      } else if (g !== v.group) {
+        return false;
+      }
+    }
     if (v.status !== "all") {
       if (v.status === "issue") {
         if (accStatus(a) === "ok") return false;
@@ -490,7 +500,17 @@
     }
     const r = o.requests || {};
     const todayReq = o.today_requests || 0;
-    const successRate = r.total ? ((r.success / r.total) * 100).toFixed(1) + "%" : "-";
+    const todayFail = o.today_failures || 0;
+    const todayTokens = o.today_tokens || 0;
+    const todayUnique = o.today_unique || 0;
+    const todaySuccess = Math.max(todayReq - todayFail, 0);
+    // 卡片一律按「东八区自然日」口径：进程累计数（reqlog）从启动算起，跨天就对不上
+    // 账号表的「今日调用」，所以这里改用 usage 的按天表（overview 下发的 today_*）。
+    const successRate = todayReq ? ((todaySuccess / todayReq) * 100).toFixed(1) + "%" : "-";
+    // 今日请求含客户端失败后的原样重发；去重数小于总数时把两者都露出来。
+    const reqFoot = todayUnique > 0 && todayUnique < todayReq
+      ? `去重 ${fmtNum(todayUnique)} · 失败 ${fmtNum(todayFail)}`
+      : `失败 ${fmtNum(todayFail)}`;
     const ps = o.credit_summary || {};
     const spent = ps.spent || 0;
     const sampledAccounts = ps.real_accounts || 0;
@@ -505,15 +525,14 @@
       : `今日估算消耗 ${fmtInt(spent)}：token × 假设单价（0.25 分/千），尚未取得余额采样，仅供参考。`;
     const cards = [
       { label: "账号总数", value: c.total || 0, foot: `可用 ${c.healthy || 0} · 冷却 ${c.cooling || 0} · 禁用 ${c.disabled || 0}` },
-      { label: "在途请求", value: c.in_flight || 0, foot: `RPM ${r.rpm ? r.rpm.toFixed(1) : "-"}`, cls: "accent" },
-      { label: "本次进程请求", value: fmtNum(r.total || 0), foot: `今日 ${fmtNum(todayReq)} · 失败 ${fmtNum(r.failure || 0)}` },
-      { label: "成功率", value: successRate, foot: `本次进程 · P50 ${fmtDur(r.latency_p50_ms)} · P95 ${fmtDur(r.latency_p95_ms)}`, cls: "ok" },
-      // Token 总量只统计上游给了 usage 的请求；未记账的条数必须一起露出来，
-      // 否则「上游没回 usage」会被读成「这个池子特别省 token」。
-      { label: "Token 总量", value: fmtNum(r.tokens_total || 0),
-        foot: r.unmetered ? `本次进程累计 · ${fmtNum(r.unmetered)} 条未记账` : "本次进程累计 · 输入 + 输出" },
+      { label: "在途请求", value: c.in_flight || 0, foot: `RPM ${r.rpm ? r.rpm.toFixed(1) : "-"}`, cls: "accent",
+        title: "实时值：当前正在处理中的请求数（不是今日累计）" },
+      { label: "今日请求", value: fmtNum(todayReq), foot: reqFoot,
+        title: "今日 0 点（东八区）起累计；含客户端失败后按重试策略原样重发的请求" },
+      { label: "今日成功率", value: successRate, foot: `成功 ${fmtNum(todaySuccess)} · 失败 ${fmtNum(todayFail)}`, cls: "ok" },
+      // 今日 Token 只统计上游给了 usage 的请求——未记账的请求不计入，脚注写明口径。
+      { label: "今日 Token", value: fmtNum(todayTokens), foot: "今日累计 · 输入 + 输出（仅上游记账的请求）" },
       { label: "今日消耗积分", value: fmtInt(spent), foot: creditFoot, title: creditTip },
-      { label: "运行时长", value: fmtDur((o.uptime_s || 0) * 1000), foot: "自进程启动" },
     ];
     $("#cards").innerHTML = cards.map((card) => `
       <div class="card ${card.cls || ""}"${card.title ? ` title="${esc(card.title)}"` : ""}>
@@ -525,7 +544,7 @@
     const meta = $("#subMeta");
     if (meta) {
       meta.textContent = c.total
-        ? `可用 ${c.healthy || 0}/${c.total} · 在途 ${c.in_flight || 0} · 成功率 ${successRate}`
+        ? `可用 ${c.healthy || 0}/${c.total} · 在途 ${c.in_flight || 0} · 今日成功率 ${successRate}`
         : "账号池为空";
     }
   }
@@ -631,6 +650,8 @@
       // 续期副行，统一交给 expirySig 一个口径，两套粒度并存会让同一次变化触发两次判定。
       a.speed_samples || 0, fmtSpeed(a).text, expirySig(a),
       a.refreshed_at || "", a.session_capped ? 1 : 0, a.session_dead ? 1 : 0,
+      // 分组名显示在账号列第二行，改了要立刻重绘。
+      groupOf(a),
       // 排序模式也在签名里：自定义顺序下每行多两个 ↑↓ 按钮，
       // 不进签名就会「切了自定义顺序，按钮不出现」。
       state.accView.sort === "custom" ? 1 : 0,
@@ -876,7 +897,8 @@
       <td class="chk-col"><input type="checkbox" class="acc-chk" data-uid="${esc(a.uid)}" ${state.accSel.has(a.uid) ? "checked" : ""} aria-label="选中 ${esc(a.uid)}"></td>
       <td class="who" data-label="账号">
         <div class="acct-name" title="${esc(a.note ? a.nickname || a.uid : "")}">${esc(a.phone || a.nickname || a.uid)}</div>
-        <div class="uid">${devTag}${esc(a.note || a.uid)}${a.has_password ? " · 可密码续期" : a.has_refresh ? "" : " · 不可续期"}</div>
+        <div class="uid">${devTag}<button class="grp${groupOf(a) ? " set" : ""}" type="button" data-act="group" data-uid="${esc(a.uid)}" data-group="${esc(groupOf(a))}"
+          title="设置账号分组（留空移出分组；输入新名字会自动建组）">${groupOf(a) ? esc(groupOf(a)) : "未分组"}</button>${esc(a.note || a.uid)}${a.has_password ? " · 可密码续期" : a.has_refresh ? "" : " · 不可续期"}</div>
       </td>
       ${renderSchedCell(a)}
       <td data-label="状态" title="${esc(st.tip || "")}"><span class="tag ${st.cls}">${esc(st.text)}</span>
@@ -944,6 +966,84 @@
     }).join("");
   }
 
+  // 账号分组：组名与归属存在后端（DataDir/account-groups.json），这里只做筛选与
+  // 整组开关。分组是展示偏好，不进凭证文件——换台机器打开面板分组仍在。
+  function groupOf(a) {
+    return String((a && a.group) || "").trim();
+  }
+
+  function accGroupList() {
+    return ((state.overview && state.overview.account_groups) || []).map(String);
+  }
+
+  // renderAccGroups 渲染分组条：每组一个筛选 chip + 一个整组调度开关。
+  // 「全部 / 未分组」只做筛选，不给开关——没有明确组成员时不该有批量动作。
+  function renderAccGroups(all) {
+    const box = $("#accGroupChips");
+    if (!box) return;
+    const names = accGroupList();
+    const v = state.accView;
+    // 组被删/改名后把选中项收回「全部」，否则会停在一个不存在的筛选上空表。
+    if (v.group !== "all" && v.group !== "none" && !names.includes(v.group)) v.group = "all";
+    const counts = {};
+    names.forEach((n) => { counts[n] = { total: 0, off: 0 }; });
+    let unassigned = 0;
+    let unassignedOff = 0;
+    all.forEach((a) => {
+      const g = groupOf(a);
+      if (!g) {
+        unassigned++;
+        if (a.disabled) unassignedOff++;
+        return;
+      }
+      if (counts[g]) {
+        counts[g].total++;
+        if (a.disabled) counts[g].off++;
+      }
+    });
+    // 每 10 秒轮询都会走到这里：签名不变就不写 DOM，避免分组条反复重排。
+    const sig = names.join("\u0001") + "|" + JSON.stringify(counts) + "|" + v.group + "|" + all.length;
+    if (box.dataset.sig !== sig) {
+      box.dataset.sig = sig;
+      const chip = (value, label, n) =>
+        `<button class="chip grp-pick${v.group === value ? " on" : ""}" type="button" data-group-pick="${esc(value)}">`
+        + `${esc(label)}<span class="n">${n}</span></button>`;
+      const groupChip = (name) => {
+        const c = counts[name] || { total: 0, off: 0 };
+        const allOff = c.total > 0 && c.off === c.total;
+        const on = c.total === 0 ? false : !allOff;
+        return `<span class="grp-item">`
+          + `<button class="chip grp-pick${v.group === name ? " on" : ""}" type="button" data-group-pick="${esc(name)}">`
+          + `${esc(name)}<span class="n">${c.total}</span></button>`
+          + `<button class="switch mini${on ? " on" : ""}" type="button" role="switch"`
+          + ` aria-checked="${on}" data-group-toggle="${esc(name)}" data-disabled="${allOff ? 1 : 0}"`
+          + ` aria-label="整组开关：${esc(name)}" title="${c.total === 0
+            ? "分组内没有账号"
+            : on
+              ? `整组关闭调度（${c.total} 个账号；账号与凭证保留）`
+              : `整组开启调度（${c.total} 个账号；同时清冷却/熔断并恢复暂停）`}"`
+          + `${c.total === 0 ? " disabled" : ""}><i></i></button></span>`;
+      };
+      box.innerHTML = chip("all", "全部", all.length)
+        + names.map(groupChip).join("")
+        + chip("none", "未分组", unassigned);
+    }
+    // 改名/删除只对「选中的具体组」有意义；选全部或未分组时藏起来。
+    const selected = v.group !== "all" && v.group !== "none" && names.includes(v.group) ? v.group : "";
+    const rename = $("#accGroupRename");
+    const del = $("#accGroupDel");
+    if (rename) rename.hidden = !selected;
+    if (del) del.hidden = !selected;
+  }
+
+  // refreshGroups 只重拉 overview：分组文件是后端读盘状态，改完必须重新取一份，
+  // 否则分组条还按旧名字渲染。
+  async function refreshGroups(select) {
+    await loadOverview();
+    if (select !== undefined) state.accView.group = select;
+    renderAccounts();
+  }
+
   // 异常汇总条：全池健康时整条 hidden，0 高 0 边距，不占位。
   // 留一条常驻空条既浪费高度，又会被读成「装饰」——异常真出现时反而不显眼。
   function renderAlertBar(all) {
@@ -1001,6 +1101,7 @@
       tbody.innerHTML = `<tr><td colspan="10"><div class="empty">
         <div class="big">账号池是空的</div>
         点右上角「添加账号」批量导入凭证，或用「浏览器授权」「手机号」登录。</div></td></tr>`;
+      renderAccGroups(list);
       renderAccChips(list);
       renderAlertBar(list);
       renderAccPager(0, 1, 0, 0);
@@ -1027,6 +1128,7 @@
     const start = (v.page - 1) * size;
     const rows = sorted.slice(start, start + size);
 
+    renderAccGroups(list);
     renderAccChips(list);
     renderAlertBar(list);
     renderAccPager(total, pages, start, rows.length);
@@ -1113,32 +1215,48 @@
       all.checked = page.length > 0 && picked === page.length;
       all.indeterminate = picked > 0 && picked < page.length;
     }
+    // 批量归组下拉每次按最新分组重建；保留「加入分组…」占位和「移出分组」，
+    // 分组改名/删除后不会留下失效选项。
+    const groupSel = $("#accBatchGroup");
+    if (groupSel) {
+      const names = accGroupList();
+      const sig = names.join("\u0001");
+      if (groupSel.dataset.groupsSig !== sig) {
+        groupSel.dataset.groupsSig = sig;
+        groupSel.innerHTML = '<option value="">加入分组…</option>'
+          + names.map((name) => `<option value="${esc(name)}">${esc(name)}</option>`).join("")
+          + '<option value="__none__">移出分组</option>';
+      }
+    }
   }
 
   const BATCH_LABELS = {
     enable: "启用", disable: "禁用", pause: "暂停", resume: "恢复",
-    checkin: "签到", balance: "刷新余额", remove: "删除",
+    checkin: "签到", balance: "刷新余额", remove: "删除", group: "加入分组",
   };
 
-  async function runBatch(action) {
+  async function runBatch(action, extra) {
     const uids = [...state.accSel];
     if (!uids.length) return;
     if (action === "remove" && !confirm(`确定删除 ${uids.length} 个账号？凭证会备份到 auths/removed/，误删可从服务器取回。`)) return;
     const bar = $("#accBatchBar");
-    const btns = bar ? [...bar.querySelectorAll("button[data-batch]")] : [];
+    const btns = bar ? [...bar.querySelectorAll("button[data-batch], #accBatchGroup")] : [];
     btns.forEach((b) => { b.disabled = true; });
+    const label = action === "group"
+      ? (extra && extra.group ? `加入分组「${extra.group}」` : "移出分组")
+      : (BATCH_LABELS[action] || action);
     try {
-      const r = await api("/panel/api/accounts/batch", { method: "POST", body: { action, uids } });
+      const r = await api("/panel/api/accounts/batch", { method: "POST", body: { action, uids, ...(extra || {}) } });
       const failed = (r.results || []).filter((x) => !x.ok);
       if (action === "remove") {
         // 成功的从选中集合摘掉；失败的留着，用户能看清是哪些没删掉。
         (r.results || []).forEach((x) => { if (x.ok) state.accSel.delete(x.uid); });
       }
       if (!failed.length) {
-        toast(`${BATCH_LABELS[action] || action}：${r.succeeded} 个已完成`, "ok");
+        toast(`${label}：${r.succeeded} 个已完成`, "ok");
       } else {
         const first = failed[0];
-        toast(`${BATCH_LABELS[action] || action}：成功 ${r.succeeded} / ${r.total}，首个失败 ${first.uid}：${first.error}`, "bad");
+        toast(`${label}：成功 ${r.succeeded} / ${r.total}，首个失败 ${first.uid}：${first.error}`, "bad");
       }
       await loadOverview();
     } catch (err) {
@@ -2143,6 +2261,66 @@
   // 异常汇总条里的「查看禁用 N」也是同一套 data-status，直接复用。
   $("#alertChips").addEventListener("click", onStatusChip);
 
+  // 分组条：点组名=只看这一组；点后面的小开关=整组开关调度。
+  $("#accGroupBar").addEventListener("click", async (e) => {
+    const pick = e.target.closest("[data-group-pick]");
+    if (pick) {
+      setAccFilter({ group: pick.dataset.groupPick });
+      return;
+    }
+    const tgl = e.target.closest("[data-group-toggle]");
+    if (tgl) {
+      const name = tgl.dataset.groupToggle;
+      const currentlyOff = tgl.dataset.disabled === "1";
+      const disabling = !currentlyOff;
+      if (disabling && !confirm(`关闭分组「${name}」内全部账号的调度？\n\n账号与凭证都会保留，只是不再参与选号；组内账号仍会签到、续期。`)) return;
+      tgl.disabled = true;
+      try {
+        const r = await api("/panel/api/accounts/groups/toggle", {
+          method: "POST", body: { name, disabled: disabling },
+        });
+        const missed = (r.total || 0) - (r.applied || 0);
+        toast(`${disabling ? "已关闭" : "已开启"}「${name}」${r.applied || 0}/${r.total || 0} 个账号的调度`
+          + (missed > 0 ? `（${missed} 个未生效）` : ""), missed > 0 ? "warn" : "ok");
+        await refreshGroups();
+      } catch (err) {
+        if (err.message !== "unauthorized") toast(err.message, "bad");
+      } finally {
+        tgl.disabled = false;
+      }
+      return;
+    }
+    if (!e.target.closest("#accGroupNew, #accGroupRename, #accGroupDel")) return;
+    try {
+      if (e.target.closest("#accGroupNew")) {
+        const raw = prompt("新建分组名（最多 24 字）：");
+        if (raw === null) return;
+        const r = await api("/panel/api/accounts/groups/create", { method: "POST", body: { name: raw } });
+        await refreshGroups(r.name);
+        toast(`已新建分组「${r.name}」`, "ok");
+      } else if (e.target.closest("#accGroupRename")) {
+        const cur = state.accView.group;
+        if (!cur || cur === "all" || cur === "none") return;
+        const raw = prompt(`把分组「${cur}」改名为：`, cur);
+        if (raw === null) return;
+        const r = await api("/panel/api/accounts/groups/rename", {
+          method: "POST", body: { name: cur, new_name: raw },
+        });
+        await refreshGroups(r.name);
+        toast(`分组已改名为「${r.name}」`, "ok");
+      } else {
+        const cur = state.accView.group;
+        if (!cur || cur === "all" || cur === "none") return;
+        if (!confirm(`删除分组「${cur}」？组内账号会回到「未分组」，账号本身不会被删除。`)) return;
+        await api("/panel/api/accounts/groups/delete", { method: "POST", body: { name: cur } });
+        await refreshGroups("all");
+        toast(`已删除分组「${cur}」`, "ok");
+      }
+    } catch (err) {
+      if (err.message !== "unauthorized") toast(err.message, "bad");
+    }
+  });
+
   $("#accSort").addEventListener("change", (e) => setAccFilter({ sort: e.target.value }));
   $("#accSize").addEventListener("change", (e) => setAccFilter({ size: Number(e.target.value) || 0 }));
   $("#accPrev").addEventListener("click", () => {
@@ -2160,7 +2338,7 @@
     if (q) q.value = "";
     const box = $("#accSearch");
     if (box) box.classList.remove("has-q");
-    setAccFilter({ q: "", status: "all" });
+    setAccFilter({ q: "", status: "all", group: "all" });
   });
 
   // ---------------------------------------------------------------------
@@ -2224,6 +2402,13 @@
     if (btn) runBatch(btn.dataset.batch);
   });
 
+  $("#accBatchGroup").addEventListener("change", async (e) => {
+    const value = e.target.value;
+    if (!value) return;
+    await runBatch("group", { group: value === "__none__" ? "" : value });
+    e.target.value = "";
+  });
+
   $("#accounts-table").addEventListener("click", async (e) => {
     const btn = e.target.closest("button[data-act]");
     if (!btn) return;
@@ -2273,6 +2458,23 @@
         const on = btn.getAttribute("aria-checked") === "true";
         await api(`/panel/api/accounts/${encodeURIComponent(uid)}/${on ? "disable" : "enable"}`, { method: "POST" });
         toast(on ? "已关闭调度（账号保留，不再参与选号）" : "已开启调度", "ok");
+      } else if (act === "group") {
+        // 分组名走 prompt：一次输入一个短名字，为它单独做弹窗不划算。
+        // 输入新名字时先建组再归属，避免「必须先建组再回来设置」的两步操作。
+        const groups = accGroupList();
+        const cur = btn.dataset.group || "";
+        const raw = prompt(`设置 ${uid} 的分组（留空 = 移出分组）\n`
+          + (groups.length ? `现有分组：${groups.join(" / ")}` : "还没有分组，输入新名字会自动创建"), cur);
+        if (raw === null) return;
+        const name = raw.trim();
+        if (name && !groups.includes(name)) {
+          await api("/panel/api/accounts/groups/create", { method: "POST", body: { name } });
+        }
+        await api(`/panel/api/accounts/${encodeURIComponent(uid)}/group`, {
+          method: "POST", body: { group: name },
+        });
+        await loadOverview();
+        toast(name ? `已加入分组「${name}」` : "已移出分组", "ok");
       } else if (act === "note") {
         // 备注走 prompt 而不是行内编辑：它一天改不了几次，行内输入框会长期
         // 占着第二行的位置，还容易被误触。
@@ -2512,16 +2714,42 @@
   //
   // 上游没有「做任务换积分」这套（官网定价页：免费版 300 积分/日，0 点重置），
   // 能自动化的只有两笔一次性奖励的领取，以及每日到账的核对。
+  //
+  // 顶部四张卡：逐号累加 remain 与 expiring_1d/3d/7d（后端按每日批次 FEFO 扣减后
+  // 给出的累进到期额）。只算拿到的号，读取失败的号不参与求和，另行提示个数。
+  function renderPointsCards(rows) {
+    const sum = { remain: 0, d1: 0, d3: 0, d7: 0, ok: 0, failed: 0 };
+    rows.forEach((row) => {
+      if (!row.audit) { sum.failed += 1; return; }
+      sum.ok += 1;
+      sum.remain += Number(row.audit.remain) || 0;
+      sum.d1 += Number(row.audit.expiring_1d) || 0;
+      sum.d3 += Number(row.audit.expiring_3d) || 0;
+      sum.d7 += Number(row.audit.expiring_7d) || 0;
+    });
+    const card = (cls, k, v, s) =>
+      `<div class="stat-card ${cls}"><div class="k">${k}</div><div class="v">${fmtNum(v)}</div><div class="s">${s}</div></div>`;
+    const failNote = sum.failed ? ` · ${sum.failed} 个号未取到` : "";
+    $("#points-cards").innerHTML =
+      card("bad", "1 天内到期", sum.d1, "含今日批次") +
+      card("warn", "3 天内到期", sum.d3, "含 1 天内") +
+      card("accent", "7 天内到期", sum.d7, "含 3 天内") +
+      card("total", "总积分", sum.remain, `${sum.ok} 个账号${failNote}`);
+  }
+
   async function loadPoints() {
     const tbody = $("#points-table tbody");
     tbody.innerHTML = `<tr><td colspan="10" class="hint">读取中…</td></tr>`;
+    $("#points-cards").innerHTML = "";
     try {
       const r = await api("/panel/api/points");
       const rows = r.accounts || [];
       if (!rows.length) {
         tbody.innerHTML = `<tr><td colspan="10" class="hint">还没有账号</td></tr>`;
+        $("#points-cards").innerHTML = "";
         return;
       }
+      renderPointsCards(rows);
       tbody.innerHTML = rows.map((row) => {
         if (!row.audit) {
           // 前面已经吃掉一列（账号名），这里只需补齐剩余的 9 列。
@@ -2575,6 +2803,7 @@
       });
     } catch (e) {
       if (e.message !== "unauthorized") tbody.innerHTML = `<tr><td colspan="10" class="hint bad">${esc(e.message)}</td></tr>`;
+      $("#points-cards").innerHTML = "";
     }
   }
 

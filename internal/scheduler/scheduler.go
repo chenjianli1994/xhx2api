@@ -184,17 +184,22 @@ func (s *Scheduler) noteCredits(uid string, credits int64) {
 	h := s.hook
 	s.hookMu.RUnlock()
 	now := time.Now()
+	// 池里原本没有余额（0）时不能当作「从 0 涨到 X」：那是首次采样，不是入账。
+	delta := int64(0)
+	if hasPrev && credits > prev {
+		delta = credits - prev
+	}
 	if h != nil {
+		// 入账必须先于定开盘基线：NoteBalance 首次采样会把 IncomeAtOpen 记成
+		// 当时的累计收入。余额本身已经含这笔增量，若先定基线再记收入，
+		// 新号入池/领礼包后的首次刷新会把入账额整笔误算成「今日消耗」
+		// （2026-12-23 实测 8804057：入账 300、余额没动，却报耗 300）。
+		if delta > 0 {
+			h.AddIncome(uid, account, float64(delta), now)
+		}
 		h.NoteBalance(uid, account, float64(credits), now)
 	}
 	s.pool.NoteCredits(uid, credits)
-	// 池里原本没有余额（0）时不能当作「从 0 涨到 X」：那是首次采样，不是入账。
-	if credits <= prev || !hasPrev {
-		return
-	}
-	if h != nil {
-		h.AddIncome(uid, account, float64(credits-prev), now)
-	}
 }
 
 // noteBillsSpent 拉一次上游流水，把「今天消费了多少分」记进按天表。

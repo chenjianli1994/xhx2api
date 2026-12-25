@@ -746,6 +746,16 @@ func (r *Recorder) load() error {
 			if d.IncomeAtOpen == 0 && d.Income > 0 && d.HasBalance() && d.BalanceOpenAt.IsZero() {
 				d.IncomeAtOpen = d.Income
 			}
+			// 修复 2026-12-23 前「先定基线、后记入账」写坏的记录：首次刷新时
+			// 入账已包含在开盘余额里，却没进 IncomeAtOpen，SpendReal 便把它当成消耗。
+			// 只认证据齐全的：余额自开盘未变、且上游流水确实采样为 0；余额下降但
+			// 被入账抵消成持平的记录（流水非 0）不能改，否则会吞掉真实消耗。
+			if d.IncomeAtOpen == 0 && d.Income > 0 && d.HasBalance() &&
+				!d.BillsAt.IsZero() && d.SpentBills == 0 &&
+				d.BalanceAt == d.BalanceOpen {
+				d.IncomeAtOpen = d.Income
+				r.dirty = true
+			}
 		}
 	}
 	return nil

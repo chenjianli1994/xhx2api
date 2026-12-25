@@ -109,3 +109,42 @@ func TestEarliestBatchExpiryNoDeductionOrAllConsumed(t *testing.T) {
 		})
 	}
 }
+
+// 顶部到期卡片按 1/3/7 天累进汇总；FEFO 扣减后的剩余才计入，扣空的批次不算。
+func TestExpirySummaryBuckets(t *testing.T) {
+	now := time.Now()
+	bills := []map[string]any{
+		dailyGrantBill(now.Add(2*time.Hour).Truncate(time.Second), 300),
+		dailyGrantBill(now.Add(36*time.Hour).Truncate(time.Second), 300),
+		dailyGrantBill(now.Add(5*24*time.Hour).Truncate(time.Second), 300),
+		dailyGrantBill(now.Add(9*24*time.Hour).Truncate(time.Second), 300),
+	}
+	body, _ := json.Marshal(map[string]any{"code": 0, "data": map[string]any{"items": bills}})
+	cases := []struct {
+		name                   string
+		daily                  int64
+		want1d, want3d, want7d int64
+		wantEarliestPoints     int64
+	}{
+		{"无消费", 1200, 300, 600, 900, 300},
+		{"最早一批被扣空", 900, 0, 300, 600, 300},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := fakeUpstream(t, map[string]http.HandlerFunc{
+				"/points/bills": func(w http.ResponseWriter, r *http.Request) {
+					_, _ = w.Write(body)
+				},
+			})
+			a := &auth.Auth{Data: auth.Data{UID: "u", AccessToken: "tok"}}
+			sum := c.ExpirySummary(context.Background(), a, tc.daily)
+			if sum.Within1d != tc.want1d || sum.Within3d != tc.want3d || sum.Within7d != tc.want7d {
+				t.Fatalf("到期分布 = %d/%d/%d，期望 %d/%d/%d",
+					sum.Within1d, sum.Within3d, sum.Within7d, tc.want1d, tc.want3d, tc.want7d)
+			}
+			if sum.EarliestPoints != tc.wantEarliestPoints {
+				t.Fatalf("最早批次剩余 = %d，期望 %d", sum.EarliestPoints, tc.wantEarliestPoints)
+			}
+		})
+	}
+}

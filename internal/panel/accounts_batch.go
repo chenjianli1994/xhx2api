@@ -309,6 +309,7 @@ func (p *Panel) accountsBatch(w http.ResponseWriter, r *http.Request) {
 	var payload struct {
 		Action string   `json:"action"`
 		UIDs   []string `json:"uids"`
+		Group  string   `json:"group"`
 	}
 	if err := decodeJSON(r, &payload); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -333,6 +334,38 @@ func (p *Panel) accountsBatch(w http.ResponseWriter, r *http.Request) {
 				results[i].Error = err.Error()
 			} else {
 				results[i].OK = true
+			}
+		}
+	case "group":
+		// 批量归组只改面板归属，不动账号凭证与调度状态。先把池里不存在的 uid
+		// 标失败，剩下的才一次性落盘；否则一个幽灵 uid 会让整批写盘失败。
+		group := strings.TrimSpace(payload.Group)
+		if group != "" && !p.groups.Exists(group) {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("分组「%s」不存在", group))
+			return
+		}
+		valid := make([]string, 0, len(uids))
+		for i, uid := range uids {
+			results[i] = batchActionResult{UID: uid}
+			if _, ok := p.cfg.Pool.Get(uid); !ok {
+				results[i].Error = "账号不存在"
+				continue
+			}
+			valid = append(valid, uid)
+		}
+		if len(valid) > 0 {
+			if err := p.groups.AssignMany(valid, group); err != nil {
+				for i := range results {
+					if results[i].Error == "" {
+						results[i].Error = err.Error()
+					}
+				}
+			} else {
+				for i := range results {
+					if results[i].Error == "" {
+						results[i].OK = true
+					}
+				}
 			}
 		}
 	case "disable", "enable", "pause", "resume":
@@ -388,7 +421,7 @@ func (p *Panel) accountsBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("[panel] 批量操作 %s：%d 个，成功 %d", payload.Action, len(uids), okCount)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": okCount == len(uids), "action": payload.Action,
+		"ok": okCount == len(uids), "action": payload.Action, "group": strings.TrimSpace(payload.Group),
 		"total": len(uids), "succeeded": okCount, "results": results,
 	})
 }

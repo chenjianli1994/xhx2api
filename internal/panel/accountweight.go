@@ -58,6 +58,9 @@ type accountView struct {
 	// 面板「续期凭证」会用它们重新登录换新票，页面据此解释按钮行为与有效期的
 	// 可续期状态。只下发布尔值，密码本身永远不随接口下发。
 	HasPassword bool `json:"has_password"`
+	// Group 是账号所属分组（空串 = 未分组）。分组只影响面板展示与整组开关，
+	// 不参与选号；存 panel DataDir 的 account-groups.json，不进凭证文件。
+	Group string `json:"group,omitempty"`
 }
 
 // accountViews 把池条目按显示顺序排好并叠加今日用量。
@@ -71,7 +74,7 @@ func (p *Panel) accountViews(entries []pool.Entry) []accountView {
 	ordered := p.order.Apply(entries)
 	out := make([]accountView, 0, len(ordered))
 	for _, e := range ordered {
-		v := accountView{Entry: e}
+		v := accountView{Entry: e, Group: p.groups.Of(e.UID)}
 		if d, ok := today[e.UID]; ok {
 			v.TodayRequests = int64(d.Requests)
 			v.TodayCredits = usage.Round2(d.Credits)

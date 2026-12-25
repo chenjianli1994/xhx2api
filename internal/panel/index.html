@@ -75,7 +75,7 @@
 
       <!-- ══ 账号 ══ -->
       <section class="pane active" id="pane-accounts">
-        <div class="cards seven" id="cards"></div>
+        <div class="cards six" id="cards"></div>
 
         <!-- 异常汇总条：全池健康时整条 hidden、不占位。计数口径与账号表的状态筛选一致，
              否则「条上数了 3 个冷却、点进去只有 2 行」会被当成 bug。 -->
@@ -95,6 +95,17 @@
               <button class="btn" data-action="bind_device_all" title="给没有可信设备的号补绑。上游只给 bound=true 的号发每日积分">补绑设备</button>
               <button class="btn primary" id="btn-open-import">添加账号</button>
             </div>
+          </div>
+
+          <!-- 分组条：组名筛选 + 每组一个整组调度开关。分组不影响选号，
+               只决定账号表怎么归类和一次开关哪些账号。 -->
+          <div class="groupbar" id="accGroupBar">
+            <span class="gb-label">分组</span>
+            <div class="chips" id="accGroupChips"></div>
+            <span class="grow"></span>
+            <button class="btn ghost mini" id="accGroupNew" type="button" title="新建一个分组">新建分组</button>
+            <button class="btn ghost mini" id="accGroupRename" type="button" hidden>改名</button>
+            <button class="btn ghost mini danger" id="accGroupDel" type="button" hidden>删除分组</button>
           </div>
 
           <!-- 工具栏全是内存运算（在当前 overview 快照上过滤/排序/分页），
@@ -135,6 +146,9 @@
           <!-- 批量操作条：有勾选才出现，避免常驻一排「什么都点不了」的按钮。 -->
           <div class="batchbar" id="accBatchBar" hidden>
             <span class="txt">已选 <b id="accSelCount">0</b> 个</span>
+            <select id="accBatchGroup" aria-label="批量加入分组" title="把已勾选账号加入现有分组">
+              <option value="">加入分组…</option>
+            </select>
             <button class="btn mini" data-batch="enable">启用</button>
             <button class="btn mini" data-batch="disable">禁用</button>
             <button class="btn mini" data-batch="pause">暂停</button>
@@ -217,6 +231,8 @@
             <h2>积分来源</h2>
             <button class="btn ghost" id="btn-points-refresh">刷新</button>
           </div>
+          <!-- 到期概览：1/3/7 天内会作废的积分（累进）与总积分，口径见 upstream.ExpirySummary。 -->
+          <div class="stat-strip" id="points-cards"></div>
           <p class="hint">上游是「发放制」不是任务制：每日 300 分 0 点自动发；新人礼、桌面端登录奖励
             和移动端登录奖励各是一次性。下面把每个号的到账情况、消耗速度和还能不能补领列出来。</p>
           <div class="table-wrap">

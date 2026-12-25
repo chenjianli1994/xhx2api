@@ -37,13 +37,18 @@ type PointSource struct {
 
 // PointAudit 是一个号的积分体检结果。
 type PointAudit struct {
-	UID     string        `json:"uid"`
-	Remain  int64         `json:"remain"`
-	Daily   int64         `json:"daily"`
-	Reward  int64         `json:"reward"`
-	Topup   int64         `json:"topup"`
-	Expire  int64         `json:"expire"` // unix 秒，0 = 不过期
-	Sources []PointSource `json:"sources"`
+	UID    string `json:"uid"`
+	Remain int64  `json:"remain"`
+	Daily  int64  `json:"daily"`
+	Reward int64  `json:"reward"`
+	Topup  int64  `json:"topup"`
+	Expire int64  `json:"expire"` // unix 秒，0 = 不过期
+	// Expiring1d/3d/7d 是累进的到期分布（3d 含 1d，7d 含 3d），只算每日积分批次；
+	// 面板顶部的「到期卡片」就是把这些数按账号求和。
+	Expiring1d int64         `json:"expiring_1d"`
+	Expiring3d int64         `json:"expiring_3d"`
+	Expiring7d int64         `json:"expiring_7d"`
+	Sources    []PointSource `json:"sources"`
 	// Spent7d 是近 7 天消耗的积分（负数流水取绝对值）。
 	Spent7d int64 `json:"spent_7d"`
 	// SpentToday 是今天（东八区）已经消耗的积分。
@@ -60,10 +65,11 @@ type PointAudit struct {
 
 // PointAudit 拉余额 + 近期流水，推出各来源的到账情况。
 func (c *Client) PointAudit(ctx context.Context, a *auth.Auth) (*PointAudit, error) {
-	usage, uerr := c.UserEntUsageDetailWithExpiry(ctx, a)
+	usage, uerr := c.UserEntUsageDetail(ctx, a)
 	if uerr != nil {
 		return nil, uerr
 	}
+	expiry := c.ExpirySummary(ctx, a, usage.Daily)
 	bills, berr := c.RecentBills(ctx, a, 100)
 	if berr != nil {
 		// 流水查不到不是致命：余额已经拿到了，就按「什么都没领」展示。
@@ -79,7 +85,8 @@ func (c *Client) PointAudit(ctx context.Context, a *auth.Auth) (*PointAudit, err
 	}
 	audit := &PointAudit{
 		UID: a.UID, Remain: usage.Remain, Daily: usage.Daily,
-		Reward: usage.Reward, Topup: usage.Topup, Expire: usage.Expire,
+		Reward: usage.Reward, Topup: usage.Topup, Expire: expiry.EarliestExpire,
+		Expiring1d: expiry.Within1d, Expiring3d: expiry.Within3d, Expiring7d: expiry.Within7d,
 	}
 
 	agg := map[string]*PointSource{}

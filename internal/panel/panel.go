@@ -93,6 +93,8 @@ type Panel struct {
 	logs   *Ring
 	// order 是账号显示顺序（只影响展示，不影响选号）。
 	order *accountOrder
+	// groups 是账号分组（只影响展示与整组开关，不影响单号选号）。
+	groups *accountGroups
 
 	// smsPending 记住「刚刚发出去的验证码属于哪条通道」。
 	//
@@ -126,6 +128,7 @@ func New(cfg Config) *Panel {
 	}
 	p := &Panel{cfg: cfg, mux: http.NewServeMux(), logins: newLoginManager(), logs: cfg.Logs}
 	p.order = newAccountOrder(cfg.DataDir)
+	p.groups = newAccountGroups(cfg.DataDir)
 	p.routes()
 	return p
 }
@@ -155,6 +158,11 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/accounts/order", p.withAuth(p.accountsOrder))
 	p.mux.HandleFunc("PUT /panel/api/accounts/order", p.withAuth(p.accountsOrderSet))
 	p.mux.HandleFunc("POST /panel/api/accounts/order/move", p.withAuth(p.accountsOrderMove))
+	p.mux.HandleFunc("POST /panel/api/accounts/groups/create", p.withAuth(p.accountGroupCreate))
+	p.mux.HandleFunc("POST /panel/api/accounts/groups/rename", p.withAuth(p.accountGroupRename))
+	p.mux.HandleFunc("POST /panel/api/accounts/groups/delete", p.withAuth(p.accountGroupDelete))
+	p.mux.HandleFunc("POST /panel/api/accounts/groups/toggle", p.withAuth(p.accountGroupToggle))
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/group", p.withAuth(p.accountGroupAssign))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/weight", p.withAuth(p.accountWeight))
 	p.mux.HandleFunc("GET /panel/api/accounts/weights", p.withAuth(p.accountsWeights))
 	p.mux.HandleFunc("GET /panel/api/accounts/daily", p.withAuth(p.accountsDaily))
@@ -328,6 +336,7 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"accounts":       accountViews,
 		"credit_summary": summarizeCreditSpend(accountViews),
 		"account_order":  p.order.List(),
+		"account_groups": p.groups.List(),
 		"default_model":  p.cfg.DefaultModel,
 		"login_sessions": p.logins.sessionsCount(),
 		"callback_base":  p.cfg.CallbackBase,
@@ -347,17 +356,32 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.RequestLog != nil {
 		payload["requests"] = requestsSummary(p.cfg.RequestLog.Metrics())
 	}
-	// 顶部「本次进程请求」与账号表「今日调用」是两个口径：前者来自 reqlog，
-	// 从进程启动累计；后者来自 usage 的按天表，从自然日零点累计。把今日数一并
-	// 下发，面板才能在卡片脚注里写明差值来源，避免用户把两者当成同一个数。
-	var todayRequests int64
-	if p.cfg.Usage != nil {
-		for _, d := range p.cfg.Usage.Today() {
-			todayRequests += d.Requests
-		}
-	}
+	// 顶部统计卡统一走「东八区自然日」口径，数据源是 usage 的按天表（不是 reqlog
+	// 的进程累计）：前者与账号表「今日调用」同源，跨零点也不会出现「卡片还是昨天的数」。
+	// 在途请求是唯一例外——它是实时量，没有「今日」口径，面板上单独标注。
+	todayRequests, todayFailures, todayTokens, todayUnique := todayTotals(p.cfg.Usage)
 	payload["today_requests"] = todayRequests
+	payload["today_failures"] = todayFailures
+	payload["today_tokens"] = todayTokens
+	payload["today_unique"] = todayUnique
 	writeJSON(w, http.StatusOK, payload)
+}
+
+// todayTotals 汇总东八区今天的请求数 / 失败数 / token / 去重请求数。
+//
+// 抽成纯函数是为了能单测口径：卡片上的数字必须与账号表「今日调用」同源（usage
+// 按天表），一旦有人改回 reqlog 的进程累计，跨零点就会露馅。
+func todayTotals(u *usage.Recorder) (requests, failures, tokens, unique int64) {
+	if u == nil {
+		return 0, 0, 0, 0
+	}
+	for _, d := range u.Today() {
+		requests += d.Requests
+		failures += d.Failures
+		tokens += d.Total
+		unique += d.UniqueRequests
+	}
+	return requests, failures, tokens, unique
 }
 
 // requestsSummary 是面板「请求」页顶部的指标快照。
